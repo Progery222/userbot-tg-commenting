@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=70", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "userbot-stand"
+version = "0.1.0"
+description = "Internal Telegram userbot testing stand"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "alembic>=1.16.0",
+  "aiosqlite>=0.20.0",
+  "asyncpg>=0.30.0",
+  "cryptography>=45.0.0",
+  "fastapi>=0.116.0",
+  "httpx>=0.28.0",
+  "openai>=1.82.0",
+  "pydantic>=2.11.0",
+  "pydantic-settings>=2.8.0",
+  "PySocks>=1.7.1",
+  "python-socks[asyncio]>=2.5.0",
+  "python-dotenv>=1.1.0",
+  "python-multipart>=0.0.20",
+  "redis>=6.0.0",
+  "sqlalchemy>=2.0.40",
+  "telethon>=1.40.0",
+  "uvicorn>=0.35.0",
+  "prometheus-client>=0.21.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3.0",
+  "pytest-asyncio>=1.0.0",
+  "ruff>=0.11.0",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"

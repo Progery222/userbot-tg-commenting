@@ -1,0 +1,89 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-userbot_stand}
+      POSTGRES_USER: ${POSTGRES_USER:-userbot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-userbot}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["python", "-m", "userbot_stand.api.main"]
+    env_file:
+      - .env
+    depends_on:
+      - postgres
+      - redis
+    ports:
+      - "8008:8000"
+    volumes:
+      - ./backend:/app/backend
+
+  telegram-worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["python", "-m", "userbot_stand.worker.telegram_worker"]
+    env_file:
+      - .env
+    depends_on:
+      - postgres
+      - redis
+    volumes:
+      - ./backend:/app/backend
+
+  automation-worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    command: ["python", "-m", "userbot_stand.automation.worker"]
+    env_file:
+      - .env
+    depends_on:
+      - postgres
+      - redis
+    volumes:
+      - ./backend:/app/backend
+
+  web-admin:
+    build:
+      context: ./web-admin
+      dockerfile: Dockerfile
+    environment:
+      VITE_API_BASE_URL: ${WEB_ADMIN_API_BASE:-http://localhost:8008}
+    depends_on:
+      - api
+    ports:
+      - "5173:5173"
+    volumes:
+      - ./web-admin:/app
+      - web-admin-node_modules:/app/node_modules
+    command: ["sh", "-c", "npm install && npm run dev"]
+
+  prometheus:
+    image: prom/prometheus:v2.55.0
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --web.enable-lifecycle
+    depends_on:
+      - api
+
+volumes:
+  postgres_data:
+  web-admin-node_modules:
+
