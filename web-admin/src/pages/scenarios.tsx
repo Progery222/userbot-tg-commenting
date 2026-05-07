@@ -1,5 +1,6 @@
 import { useState, useCallback } from "react";
 import { useApp } from "@/components/app-provider";
+import { useT } from "@/lib/i18n";
 import { apiFetch } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import {
@@ -37,7 +38,8 @@ type FormState = {
   reaction_count: number;
   publish_delay_seconds: number;
   allow_reassignment_on_block: boolean;
-  channel_ids: string;
+  approval_required: boolean;
+  target_ids: string[];
   account_ids: string[];
 };
 
@@ -47,17 +49,27 @@ const defaultForm: FormState = {
   reaction_count: 1,
   publish_delay_seconds: 0,
   allow_reassignment_on_block: false,
-  channel_ids: "",
+  approval_required: false,
+  target_ids: [],
   account_ids: [],
 };
 
 export function ScenariosPage() {
   const { data, loading, error, refresh } = useApp();
+  const t = useT();
   const [formOpen, setFormOpen] = useState(false);
   const [form, setForm] = useState<FormState>(defaultForm);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitSuccess, setSubmitSuccess] = useState(false);
+
+  // Quick-add: один ID discussion-группы → бэкенд создаёт TargetChannel и
+  // ставит join-jobs для выбранных аккаунтов автоматически.
+  const [quickGroupId, setQuickGroupId] = useState("");
+  const [quickInvite, setQuickInvite] = useState("");
+  const [quickAdding, setQuickAdding] = useState(false);
+  const [quickError, setQuickError] = useState<string | null>(null);
+  const [quickInfo, setQuickInfo] = useState<string | null>(null);
 
   const updateForm = useCallback(
     <K extends keyof FormState>(key: K, value: FormState[K]) => {
@@ -78,20 +90,69 @@ export function ScenariosPage() {
     });
   }, []);
 
+  const toggleTarget = useCallback((targetId: string) => {
+    setForm((prev) => {
+      const has = prev.target_ids.includes(targetId);
+      return {
+        ...prev,
+        target_ids: has
+          ? prev.target_ids.filter((id) => id !== targetId)
+          : [...prev.target_ids, targetId],
+      };
+    });
+  }, []);
+
   const resetForm = useCallback(() => {
     setForm(defaultForm);
     setSubmitError(null);
     setSubmitSuccess(false);
   }, []);
 
+  const handleQuickAddDiscussion = useCallback(async () => {
+    if (!quickGroupId.trim()) {
+      setQuickError("Введите ID или @username группы");
+      return;
+    }
+    setQuickAdding(true);
+    setQuickError(null);
+    setQuickInfo(null);
+    try {
+      const resp = await apiFetch<{
+        target_id: string;
+        joins_queued: number;
+        scenario_updated: boolean;
+        telegram_chat_id: string;
+      }>("/targets/quick-add-discussion", {
+        method: "POST",
+        body: JSON.stringify({
+          group_id: quickGroupId.trim(),
+          invite_link: quickInvite.trim() || null,
+          account_ids: form.account_ids,
+        }),
+      });
+      setQuickInfo(
+        `Группа ${resp.telegram_chat_id} добавлена. Поставлено join-jobs: ${resp.joins_queued}.`
+      );
+      // Автоматически отметим её в списке целей сценария.
+      setForm((prev) =>
+        prev.target_ids.includes(resp.target_id)
+          ? prev
+          : { ...prev, target_ids: [...prev.target_ids, resp.target_id] }
+      );
+      setQuickGroupId("");
+      setQuickInvite("");
+      await refresh();
+    } catch (err) {
+      setQuickError(err instanceof Error ? err.message : "Не удалось добавить");
+    } finally {
+      setQuickAdding(false);
+    }
+  }, [quickGroupId, quickInvite, form.account_ids, refresh]);
+
   const handleSubmit = useCallback(async () => {
     setSubmitting(true);
     setSubmitError(null);
     try {
-      const channel_ids = form.channel_ids
-        .split("\n")
-        .map((s) => s.trim())
-        .filter(Boolean);
       await apiFetch<Scenario>("/scenarios", {
         method: "POST",
         body: JSON.stringify({
@@ -100,7 +161,8 @@ export function ScenariosPage() {
           reaction_count: form.reaction_count,
           publish_delay_seconds: form.publish_delay_seconds,
           allow_reassignment_on_block: form.allow_reassignment_on_block,
-          channel_ids,
+          approval_required: form.approval_required,
+          channel_ids: form.target_ids,
           account_ids: form.account_ids,
         }),
       });
@@ -108,7 +170,7 @@ export function ScenariosPage() {
       await refresh();
     } catch (err) {
       setSubmitError(
-        err instanceof Error ? err.message : "Failed to create scenario"
+        err instanceof Error ? err.message : t("scenarios.failed")
       );
     } finally {
       setSubmitting(false);
@@ -120,7 +182,7 @@ export function ScenariosPage() {
       <div className="flex h-96 items-center justify-center">
         <div className="flex items-center gap-2 text-muted-foreground">
           <Activity className="h-5 w-5 animate-spin" />
-          <span className="text-sm font-medium">Loading scenarios...</span>
+          <span className="text-sm font-medium">{t("scenarios.loadingMsg")}</span>
         </div>
       </div>
     );
@@ -134,7 +196,7 @@ export function ScenariosPage() {
             <div className="flex items-center gap-2">
               <AlertTriangle className="h-5 w-5 text-red-600 dark:text-red-400" />
               <CardTitle className="text-red-600 dark:text-red-400">
-                Error loading data
+                {t("common.error")}
               </CardTitle>
             </div>
             <CardDescription>{error}</CardDescription>
@@ -146,19 +208,20 @@ export function ScenariosPage() {
 
   const scenarios = data?.scenarios ?? [];
   const accounts = data?.accounts ?? [];
+  const targets = data?.targets ?? [];
 
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">Scenarios</h1>
+          <h1 className="text-2xl font-bold tracking-tight">{t("scenarios.title")}</h1>
           <p className="text-sm text-muted-foreground mt-1">
-            Manage automation scenarios, channels, and linked accounts.
+            {t("scenarios.subtitle")}
           </p>
         </div>
         <Button onClick={() => setFormOpen(true)}>
           <Plus className="mr-2 h-4 w-4" />
-          Create Scenario
+          {t("scenarios.createButton")}
         </Button>
       </div>
 
@@ -167,12 +230,9 @@ export function ScenariosPage() {
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
               <Plus className="h-4 w-4 text-primary" />
-              Create New Scenario
+              {t("scenarios.createTitle")}
             </CardTitle>
-            <CardDescription>
-              Configure a new scenario with target channels and assigned
-              accounts.
-            </CardDescription>
+            <CardDescription>{t("scenarios.createDesc")}</CardDescription>
           </CardHeader>
           <CardContent>
             {submitError && (
@@ -185,12 +245,8 @@ export function ScenariosPage() {
             {submitSuccess ? (
               <div className="flex flex-col items-center justify-center py-8">
                 <CheckCircle2 className="h-12 w-12 text-emerald-600 dark:text-emerald-400" />
-                <p className="mt-4 text-lg font-semibold">
-                  Scenario created successfully
-                </p>
-                <p className="text-sm text-muted-foreground">
-                  The scenario has been added and is ready to use.
-                </p>
+                <p className="mt-4 text-lg font-semibold">{t("scenarios.successTitle")}</p>
+                <p className="text-sm text-muted-foreground">{t("scenarios.successDesc")}</p>
                 <Button
                   className="mt-6"
                   onClick={() => {
@@ -198,22 +254,22 @@ export function ScenariosPage() {
                     resetForm();
                   }}
                 >
-                  Done
+                  {t("common.done")}
                 </Button>
               </div>
             ) : (
               <div className="space-y-4">
                 <div className="space-y-2">
-                  <Label htmlFor="name">Name</Label>
+                  <Label htmlFor="name">{t("scenarios.name")}</Label>
                   <Input
                     id="name"
-                    placeholder="My Scenario"
+                    placeholder={t("scenarios.namePlaceholder")}
                     value={form.name}
                     onChange={(e) => updateForm("name", e.target.value)}
                   />
                 </div>
                 <div className="space-y-2">
-                  <Label htmlFor="prompt_template">LLM prompt (system)</Label>
+                  <Label htmlFor="prompt_template">{t("scenarios.prompt")}</Label>
                   <Textarea
                     id="prompt_template"
                     rows={4}
@@ -237,13 +293,12 @@ export function ScenariosPage() {
                     className="h-4 w-4 rounded border-border"
                   />
                   <Label htmlFor="allow_reassignment" className="font-normal">
-                    Reassign publish to another scenario account on long flood
-                    wait
+                    {t("scenarios.reassign")}
                   </Label>
                 </div>
                 <div className="grid gap-4 md:grid-cols-2">
                   <div className="space-y-2">
-                    <Label htmlFor="reaction_count">Reaction Count</Label>
+                    <Label htmlFor="reaction_count">{t("scenarios.reactionCount")}</Label>
                     <Input
                       id="reaction_count"
                       type="number"
@@ -259,7 +314,7 @@ export function ScenariosPage() {
                   </div>
                   <div className="space-y-2">
                     <Label htmlFor="publish_delay_seconds">
-                      Publish Delay (seconds)
+                      {t("scenarios.publishDelay")}
                     </Label>
                     <Input
                       id="publish_delay_seconds"
@@ -275,27 +330,92 @@ export function ScenariosPage() {
                     />
                   </div>
                 </div>
-                <div className="space-y-2">
-                  <Label htmlFor="channel_ids">Channel IDs</Label>
-                  <Textarea
-                    id="channel_ids"
-                    placeholder="Enter one channel ID per line"
-                    value={form.channel_ids}
-                    onChange={(e) =>
-                      updateForm("channel_ids", e.target.value)
-                    }
-                    rows={4}
-                  />
+                <div className="space-y-2 rounded-md border border-dashed p-3">
+                  <Label>Быстро добавить группу обсуждений</Label>
                   <p className="text-xs text-muted-foreground">
-                    One Telegram channel ID per line.
+                    Введите ID (например, -1001234567890), @username или
+                    https://t.me/... Бэкенд создаст цель и автоматически
+                    поставит join-jobs для выбранных аккаунтов.
                   </p>
+                  <div className="flex flex-col gap-2 md:flex-row">
+                    <Input
+                      placeholder="-100… или @group или https://t.me/+hash"
+                      value={quickGroupId}
+                      onChange={(e) => setQuickGroupId(e.target.value)}
+                      disabled={quickAdding}
+                    />
+                    <Input
+                      placeholder="invite-link (для приватных)"
+                      value={quickInvite}
+                      onChange={(e) => setQuickInvite(e.target.value)}
+                      disabled={quickAdding}
+                    />
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={handleQuickAddDiscussion}
+                      disabled={quickAdding || !quickGroupId.trim()}
+                    >
+                      {quickAdding && (
+                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                      )}
+                      Добавить
+                    </Button>
+                  </div>
+                  {quickError && (
+                    <p className="text-xs text-red-600">{quickError}</p>
+                  )}
+                  {quickInfo && (
+                    <p className="text-xs text-emerald-600">{quickInfo}</p>
+                  )}
                 </div>
                 <div className="space-y-2">
-                  <Label>Accounts</Label>
+                  <Label>{t("scenarios.channelIds")}</Label>
+                  <div className="rounded-md border p-3 space-y-2 max-h-48 overflow-auto">
+                    {targets.length === 0 ? (
+                      <p className="text-sm text-muted-foreground">
+                        {t("scenarios.noTargets")}
+                      </p>
+                    ) : (
+                      targets.map((tg) => (
+                        <div key={tg.id} className="flex items-center gap-2">
+                          <input
+                            id={`target-${tg.id}`}
+                            type="checkbox"
+                            checked={form.target_ids.includes(tg.id)}
+                            onChange={() => toggleTarget(tg.id)}
+                            className="h-4 w-4 rounded border-border"
+                          />
+                          <Label htmlFor={`target-${tg.id}`} className="font-normal flex-1">
+                            <span className="font-medium">{tg.title}</span>
+                            <span className="text-xs text-muted-foreground ml-2 font-mono">
+                              {tg.username ? `@${tg.username}` : tg.telegram_channel_id}
+                            </span>
+                          </Label>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <input
+                    id="approval_required"
+                    type="checkbox"
+                    checked={form.approval_required}
+                    onChange={(e) => updateForm("approval_required", e.target.checked)}
+                    className="h-4 w-4 rounded border-border"
+                  />
+                  <Label htmlFor="approval_required" className="font-normal">
+                    {t("scenarios.approvalRequired")}
+                  </Label>
+                </div>
+                <div className="space-y-2">
+                  <Label>{t("scenarios.accounts")}</Label>
                   <div className="rounded-md border p-3 space-y-2">
                     {accounts.length === 0 ? (
                       <p className="text-sm text-muted-foreground">
-                        No accounts available.
+                        {t("scenarios.noAccounts")}
                       </p>
                     ) : (
                       accounts.map((account) => (
@@ -327,13 +447,14 @@ export function ScenariosPage() {
                     disabled={
                       !form.name ||
                       form.account_ids.length === 0 ||
+                      form.target_ids.length === 0 ||
                       submitting
                     }
                   >
                     {submitting && (
                       <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                     )}
-                    Create
+                    {t("common.create")}
                   </Button>
                   <Button
                     variant="outline"
@@ -343,7 +464,7 @@ export function ScenariosPage() {
                     }}
                     disabled={submitting}
                   >
-                    Cancel
+                    {t("common.cancel")}
                   </Button>
                 </div>
               </div>
@@ -354,27 +475,26 @@ export function ScenariosPage() {
 
       <Card>
         <CardHeader>
-          <CardTitle>Scenarios</CardTitle>
+          <CardTitle>{t("scenarios.listTitle")}</CardTitle>
           <CardDescription>
-            {scenarios.length} scenario{scenarios.length !== 1 ? "s" : ""}{" "}
-            configured
+            {scenarios.length} {t("scenarios.configured")}
           </CardDescription>
         </CardHeader>
         <CardContent>
           {scenarios.length === 0 ? (
             <div className="flex h-32 items-center justify-center text-sm text-muted-foreground">
-              No scenarios configured yet.
+              {t("scenarios.empty")}
             </div>
           ) : (
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>Name</TableHead>
-                  <TableHead>Reactions</TableHead>
-                  <TableHead>Delay (s)</TableHead>
-                  <TableHead>Channels</TableHead>
-                  <TableHead>Accounts</TableHead>
-                  <TableHead>Flood reassign</TableHead>
+                  <TableHead>{t("scenarios.name")}</TableHead>
+                  <TableHead>{t("scenarios.colReactions")}</TableHead>
+                  <TableHead>{t("scenarios.colDelay")}</TableHead>
+                  <TableHead>{t("scenarios.colChannels")}</TableHead>
+                  <TableHead>{t("scenarios.accounts")}</TableHead>
+                  <TableHead>{t("scenarios.colFloodReassign")}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -407,7 +527,9 @@ export function ScenariosPage() {
                       </div>
                     </TableCell>
                     <TableCell>
-                      {scenario.allow_reassignment_on_block ? "Yes" : "No"}
+                      {scenario.allow_reassignment_on_block
+                        ? t("common.yes")
+                        : t("common.no")}
                     </TableCell>
                   </TableRow>
                 ))}

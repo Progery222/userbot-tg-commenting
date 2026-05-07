@@ -166,6 +166,17 @@ class StickySessionManager:
                 await client.disconnect()
                 raise RuntimeError("Stored session is not authorized")
 
+            # StringSession не сохраняет entity-кэш между процессами. Прогрев первой
+            # сотней диалогов даёт client'у access_hash для всех каналов/групп, иначе
+            # send_message по int-id `-100…` падает с "Cannot find any entity".
+            try:
+                async for _ in client.iter_dialogs(limit=200):
+                    pass
+            except Exception:
+                logger.exception(
+                    "Failed to warm up dialog cache for account %s", account.id
+                )
+
             self._clients[account.id] = client
             self._proxy_map[account.id] = proxy
             logger.info(

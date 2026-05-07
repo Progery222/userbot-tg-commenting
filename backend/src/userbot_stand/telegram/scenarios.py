@@ -7,8 +7,10 @@ from uuid import UUID
 
 from sqlalchemy import func, select
 from telethon import events
+from telethon.errors.rpcerrorlist import UserAlreadyParticipantError
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest
+from telethon.tl.types import PeerChannel
 
 from userbot_stand.db.models import (
     Account,
@@ -21,6 +23,7 @@ from userbot_stand.db.models import (
     OutboundProxy,
     SystemEventType,
     TargetChannel,
+    TargetType,
     TargetValidationStatus,
 )
 from userbot_stand.db.session import SessionLocal
@@ -116,7 +119,23 @@ class CommentScenario:
         )
 
         channel_map = {str(target.telegram_channel_id): target for target in targets}
-        chats = [target.username or target.telegram_channel_id for target in targets]
+
+        def _chat_ref(target):
+            if target.username:
+                return target.username
+            raw = str(target.telegram_channel_id).strip()
+            return int(raw) if raw.lstrip("-").isdigit() else raw
+
+        chats = [_chat_ref(target) for target in targets]
+
+        try:
+            from userbot_stand.telegram.mentions import attach_mention_handler
+            from userbot_stand.telegram.private_messages import attach_pm_handler
+
+            attach_pm_handler(client, account)
+            attach_mention_handler(client, account)
+        except Exception:
+            logger.exception("Failed to attach PM/mention handlers for account %s", account_id)
 
         @client.on(events.NewMessage(chats=chats))
         async def on_new_message(event: events.NewMessage.Event) -> None:
@@ -131,8 +150,20 @@ class CommentScenario:
                         break
             if target is None:
                 return
+            # Для discussion-группы пропускаем только корни тредов: сообщения,
+            # автоматически опубликованные каналом-владельцем (from_id = peerChannel).
+            # Любые другие сообщения в группе — это пользовательские комментарии,
+            # на которые мы не должны реагировать.
+            if target.target_type == TargetType.discussion_group:
+                from_id = getattr(event.message, "from_id", None)
+                if not isinstance(from_id, PeerChannel):
+                    return
             async with SessionLocal() as session:
                 try:
+                    import json as _json
+                    raw = _json.loads(
+                        _json.dumps(event.message.to_dict(), default=str)
+                    )
                     post = await create_detected_post(
                         session,
                         DetectedPostCreate(
@@ -140,7 +171,7 @@ class CommentScenario:
                             telegram_post_id=str(event.message.id),
                             discussion_message_id=str(event.message.id),
                             message_text=event.raw_text or "",
-                            raw_payload=event.message.to_dict(),
+                            raw_payload=raw,
                         ),
                     )
                     await enqueue(
@@ -232,6 +263,16 @@ class JoinScenario:
         chat_title: str | None,
         join_type: str,
     ) -> None:
+        # Idempotent: AccountJoinLog has unique (account_id, telegram_chat_id);
+        # second join of the same chat by the same account is silently skipped.
+        existing_result = await session.execute(
+            select(AccountJoinLog).where(
+                AccountJoinLog.account_id == account_id,
+                AccountJoinLog.telegram_chat_id == telegram_chat_id,
+            )
+        )
+        if existing_result.scalar_one_or_none() is not None:
+            return
         log = AccountJoinLog(
             account_id=account_id,
             telegram_chat_id=telegram_chat_id,
@@ -264,7 +305,7 @@ class JoinScenario:
         proxy: OutboundProxy | None,
         username: str,
     ) -> Any:
-        """Join a public channel/group by username."""
+        """Join a public channel/group by username or numeric id (idempotent)."""
         async with SessionLocal() as session:
             if not await self.can_join(account.id):
                 raise RuntimeError(f"Daily join limit reached for account {account.id}")
@@ -276,8 +317,22 @@ class JoinScenario:
             proxy=proxy,
         )
         await humanized_join_delay()
-        entity = await client.get_entity(username)
-        result = await client(JoinChannelRequest(channel=entity))
+        # Normalize numeric IDs (e.g. "-1001234…") to int — Telethon's get_entity
+        # treats numeric strings as usernames and fails. Real usernames stay strings.
+        ref_raw = (username or "").strip().lstrip("@")
+        target_ref: int | str = (
+            int(ref_raw) if ref_raw.lstrip("-").isdigit() else ref_raw
+        )
+        entity = await client.get_entity(target_ref)
+        try:
+            result = await client(JoinChannelRequest(channel=entity))
+        except UserAlreadyParticipantError:
+            logger.info(
+                "Account %s already participates in %s — treating as success",
+                account.id,
+                username,
+            )
+            result = entity
 
         async with SessionLocal() as session:
             await self._record_join(
@@ -314,10 +369,19 @@ class JoinScenario:
         await humanized_join_delay()
         # Extract hash from link like https://t.me/+XXXX or t.me/+XXXX
         invite_hash = invite_link.split("/")[-1].replace("+", "")
-        result = await client(ImportChatInviteRequest(hash=invite_hash))
-
-        chat_id = str(getattr(result, "id", invite_hash))
-        chat_title = getattr(result, "title", None)
+        try:
+            result = await client(ImportChatInviteRequest(hash=invite_hash))
+            chat_id = str(getattr(result, "id", invite_hash))
+            chat_title = getattr(result, "title", None)
+        except UserAlreadyParticipantError:
+            logger.info(
+                "Account %s already participates in invite %s — treating as success",
+                account.id,
+                invite_link,
+            )
+            result = None
+            chat_id = invite_hash
+            chat_title = None
         async with SessionLocal() as session:
             await self._record_join(session, account.id, chat_id, chat_title, "private")
         logger.info(

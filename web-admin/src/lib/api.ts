@@ -39,25 +39,20 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
   return response.json() as Promise<T>;
 }
 
+// Browser parallel-connection limits + transient TCP issues mean any of the 12
+// loadAllData() requests can fail individually. With Promise.all that takes
+// down the whole dashboard. Use allSettled and fall back to empty/null for
+// failed slices so the UI degrades gracefully instead of dying.
+function settled<T>(p: PromiseSettledResult<T>, fallback: T): T {
+  return p.status === "fulfilled" ? p.value : fallback;
+}
+
 export async function loadAllData() {
   const token = getToken();
   if (!token) {
     throw new Error("No admin token");
   }
-  const [
-    accounts,
-    sessions,
-    profiles,
-    approvalTasks,
-    drafts,
-    publishJobs,
-    proxies,
-    scenarios,
-    targets,
-    cooldowns,
-    events,
-    workerHealth,
-  ] = await Promise.all([
+  const results = await Promise.allSettled([
     apiFetch<Account[]>("/accounts"),
     apiFetch<AccountSession[]>("/account-sessions"),
     apiFetch<ClientProfile[]>("/client-profiles"),
@@ -72,18 +67,29 @@ export async function loadAllData() {
     apiFetch<WorkerHealth>("/health/workers"),
   ]);
   return {
-    accounts,
-    sessions,
-    profiles,
-    approvalTasks,
-    drafts,
-    publishJobs,
-    proxies,
-    scenarios,
-    targets,
-    cooldowns,
-    events,
-    workerHealth,
+    accounts: settled(results[0] as PromiseSettledResult<Account[]>, []),
+    sessions: settled(results[1] as PromiseSettledResult<AccountSession[]>, []),
+    profiles: settled(results[2] as PromiseSettledResult<ClientProfile[]>, []),
+    approvalTasks: settled(results[3] as PromiseSettledResult<ApprovalTask[]>, []),
+    drafts: settled(results[4] as PromiseSettledResult<Draft[]>, []),
+    publishJobs: settled(results[5] as PromiseSettledResult<PublishJob[]>, []),
+    proxies: settled(results[6] as PromiseSettledResult<ProxyItem[]>, []),
+    scenarios: settled(results[7] as PromiseSettledResult<Scenario[]>, []),
+    targets: settled(results[8] as PromiseSettledResult<Target[]>, []),
+    cooldowns: settled(results[9] as PromiseSettledResult<Cooldown[]>, []),
+    events: settled(results[10] as PromiseSettledResult<EventItem[]>, []),
+    workerHealth: settled(
+      results[11] as PromiseSettledResult<WorkerHealth>,
+      {
+        connected_accounts: 0,
+        running_listeners: 0,
+        tracked_channels: 0,
+        queued_publish_jobs: 0,
+        pending_approval_tasks: 0,
+        revoked_accounts: 0,
+        accounts_in_cooldown: 0,
+      } as WorkerHealth,
+    ),
   };
 }
 

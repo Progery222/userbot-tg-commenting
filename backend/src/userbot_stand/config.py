@@ -16,6 +16,10 @@ class Settings(BaseSettings):
 
     openai_api_key: str | None = Field(default=None, alias="OPENAI_API_KEY")
     openai_model: str = Field(default="gpt-4.1-mini", alias="OPENAI_MODEL")
+    openai_embedding_model: str = Field(
+        default="text-embedding-3-small", alias="OPENAI_EMBEDDING_MODEL"
+    )
+    openai_embedding_dim: int = Field(default=1536, alias="OPENAI_EMBEDDING_DIM")
 
     telegram_api_id: int | None = Field(default=None, alias="TELEGRAM_API_ID")
     telegram_api_hash: str | None = Field(default=None, alias="TELEGRAM_API_HASH")
@@ -35,6 +39,63 @@ class Settings(BaseSettings):
     )
     dialog_memory_max_messages: int = Field(
         default=20, ge=5, le=200, alias="DIALOG_MEMORY_MAX_MESSAGES"
+    )
+    daily_join_limit: int = Field(default=8, ge=0, alias="DAILY_JOIN_LIMIT")
+    daily_message_limit: int = Field(default=400, ge=0, alias="DAILY_MESSAGE_LIMIT")
+    daily_comment_limit: int = Field(default=80, ge=0, alias="DAILY_COMMENT_LIMIT")
+    global_msg_per_second: int = Field(
+        default=25, ge=0, alias="GLOBAL_MSG_PER_SECOND",
+        description="0 disables the gate",
+    )
+    global_msg_per_minute: int = Field(
+        default=1200, ge=0, alias="GLOBAL_MSG_PER_MINUTE",
+    )
+    alerts_bot_token: str | None = Field(
+        default=None,
+        alias="ALERTS_BOT_TOKEN",
+        description="Telegram Bot API token for the dedicated alerts bot (NOT a userbot)",
+    )
+    alerts_chat_id: str | None = Field(
+        default=None,
+        alias="ALERTS_CHAT_ID",
+        description="Chat id (numeric or @channel_username) where alerts are delivered",
+    )
+    pm_auto_reply_tag: str = Field(
+        default="pm-bot",
+        alias="PM_AUTO_REPLY_TAG",
+        description="Account tag that enables LLM auto-replies in private chats",
+    )
+    pm_auto_reply_max_turns: int = Field(
+        default=10,
+        ge=0,
+        alias="PM_AUTO_REPLY_MAX_TURNS",
+        description="Max LLM-generated replies per (account, peer) within 24h",
+    )
+    pm_auto_reply_prompt: str = Field(
+        default=(
+            "Ты обычный пользователь Telegram. Отвечай в ЛС коротко и дружелюбно, "
+            "по-русски, без формализма и приветствий типа 'Здравствуйте'. "
+            "Не раскрывай что ты бот."
+        ),
+        alias="PM_AUTO_REPLY_PROMPT",
+    )
+    mention_auto_reply_tag: str = Field(
+        default="mention-bot",
+        alias="MENTION_AUTO_REPLY_TAG",
+        description="Account tag that enables LLM replies when mentioned in groups",
+    )
+    mention_auto_reply_max_per_chat: int = Field(
+        default=5,
+        ge=0,
+        alias="MENTION_AUTO_REPLY_MAX_PER_CHAT",
+        description="Max LLM replies per (account, chat) within 24h",
+    )
+    mention_auto_reply_prompt: str = Field(
+        default=(
+            "Тебя только что упомянули в групповом чате. Ответь как обычный участник: "
+            "коротко, по делу, дружелюбно, по-русски, без формализма и эмодзи."
+        ),
+        alias="MENTION_AUTO_REPLY_PROMPT",
     )
     metrics_token: str | None = Field(
         default=None,

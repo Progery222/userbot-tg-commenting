@@ -48,6 +48,7 @@ import {
   Activity,
 } from "lucide-react";
 import type { Account, ProxyItem, AccountSession } from "@/types";
+import { SessionImportCard } from "@/components/session-import-card";
 
 type WizardStep = 1 | 2 | 3 | 4;
 
@@ -57,6 +58,8 @@ type WizardForm = {
   environment: "test" | "prod";
   is_canary: boolean;
   proxy_id: string | null;
+  telegram_api_id: string;
+  telegram_api_hash: string;
   device_label: string;
   system_version: string;
   app_version: string;
@@ -71,6 +74,8 @@ const defaultForm: WizardForm = {
   environment: "test",
   is_canary: false,
   proxy_id: null,
+  telegram_api_id: "",
+  telegram_api_hash: "",
   device_label: "iPhone 15 Pro",
   system_version: "iOS 17.4",
   app_version: "10.8.1",
@@ -248,6 +253,8 @@ export function AccountsPage() {
     setWizardSubmitting(true);
     setWizardError(null);
     try {
+      const apiIdTrim = form.telegram_api_id.trim();
+      const apiHashTrim = form.telegram_api_hash.trim();
       const account = await apiFetch<Account>("/accounts", {
         method: "POST",
         body: JSON.stringify({
@@ -255,6 +262,8 @@ export function AccountsPage() {
           phone_number: form.phone_number,
           environment: form.environment,
           is_canary: form.is_canary,
+          telegram_api_id: apiIdTrim ? Number(apiIdTrim) : null,
+          telegram_api_hash: apiHashTrim || null,
         }),
       });
       setAccountId(account.id);
@@ -454,6 +463,8 @@ export function AccountsPage() {
         </Button>
       </div>
 
+      <SessionImportCard />
+
       {wizardOpen && (
         <Card className="border-primary/20">
           <CardHeader>
@@ -514,6 +525,37 @@ export function AccountsPage() {
                           updateForm("phone_number", e.target.value)
                         }
                       />
+                    </div>
+                    <div className="grid gap-4 md:grid-cols-2">
+                      <div className="space-y-2">
+                        <Label htmlFor="api_id">
+                          Telegram api_id{" "}
+                          <span className="text-xs text-muted-foreground">
+                            (опц., иначе берётся из .env)
+                          </span>
+                        </Label>
+                        <Input
+                          id="api_id"
+                          inputMode="numeric"
+                          placeholder="34983660"
+                          value={form.telegram_api_id}
+                          onChange={(e) =>
+                            updateForm("telegram_api_id", e.target.value)
+                          }
+                        />
+                      </div>
+                      <div className="space-y-2">
+                        <Label htmlFor="api_hash">Telegram api_hash</Label>
+                        <Input
+                          id="api_hash"
+                          type="password"
+                          placeholder="32-символьный hash от my.telegram.org"
+                          value={form.telegram_api_hash}
+                          onChange={(e) =>
+                            updateForm("telegram_api_hash", e.target.value)
+                          }
+                        />
+                      </div>
                     </div>
                     <div className="grid gap-4 md:grid-cols-2">
                       <div className="space-y-2">

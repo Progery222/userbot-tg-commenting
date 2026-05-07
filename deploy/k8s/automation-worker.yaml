@@ -1,0 +1,25 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: automation-worker
+  namespace: userbot-stand
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: automation-worker
+  template:
+    metadata:
+      labels:
+        app: automation-worker
+    spec:
+      containers:
+        - name: automation-worker
+          image: ghcr.io/your-org/userbot-stand/api:latest
+          command: ["python", "-m", "userbot_stand.automation.worker"]
+          envFrom:
+            - configMapRef: { name: userbot-config }
+            - secretRef:    { name: userbot-secrets }
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits:   { cpu: "1",  memory: 1Gi }

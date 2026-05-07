@@ -19,6 +19,7 @@ from userbot_stand.db.models import (
     ClientProfile,
     CommentDraft,
     CooldownScope,
+    EventLevel,
     OutboundProxy,
     PublishJob,
     PublishJobStatus,
@@ -47,8 +48,15 @@ from userbot_stand.services.control_plane import (
     try_reassign_publish_after_flood,
 )
 from userbot_stand.services import queue
+from userbot_stand.services.daily_limits import (
+    bump_flood_streak,
+    check_quota,
+    increment as incr_quota,
+    reset_flood_streak,
+)
 from userbot_stand.services.queue import QueueTopics, dequeue
 from userbot_stand.services.sleep_window import account_in_sleep_window
+from userbot_stand.services.warmup import effective_limit
 from userbot_stand.telegram.fatal_auth import is_fatal_session_error
 from userbot_stand.telegram.rate_limiter import AccountCooldownError
 from userbot_stand.telegram.scenarios import CommentScenario, JoinScenario
@@ -207,6 +215,19 @@ async def handle_publish_job(payload: dict) -> None:
             await session.commit()
             return
 
+        if account.spam_restricted_until and _as_aware(
+            account.spam_restricted_until
+        ) > utcnow():
+            job.status = PublishJobStatus.blocked
+            job.last_error = (
+                f"Account is spam-restricted until "
+                f"{account.spam_restricted_until.isoformat()}"
+            )
+            job.locked_at = None
+            job.worker_id = None
+            await session.commit()
+            return
+
         profile = await _get_profile(session, account.id)
         if profile is None or profile.locked_at is None:
             await mark_publish_job_failed(
@@ -234,6 +255,34 @@ async def handle_publish_job(payload: dict) -> None:
             return
         comment_to_raw = draft.generation_meta.get("comment_to")
         comment_to = int(comment_to_raw) if comment_to_raw is not None else None
+        reply_to_raw = draft.generation_meta.get("reply_to")
+        reply_to = int(reply_to_raw) if reply_to_raw is not None else None
+
+        comment_limit = effective_limit(account, "comments", settings)
+        comment_check = await check_quota(account.id, "comments", comment_limit)
+        if not comment_check.allowed:
+            job.status = PublishJobStatus.blocked
+            job.last_error = (
+                f"Daily comment quota exceeded: "
+                f"{comment_check.current}/{comment_check.limit}"
+            )
+            job.locked_at = None
+            job.worker_id = None
+            await log_event(
+                session,
+                event_type=SystemEventType.system_error,
+                level=EventLevel.warning,
+                message="Daily comment quota exceeded",
+                entity_type="account",
+                entity_id=str(account.id),
+                payload={
+                    "current": comment_check.current,
+                    "limit": comment_check.limit,
+                },
+            )
+            await session.commit()
+            return
+
         try:
             job.status = PublishJobStatus.sending
             await session.commit()
@@ -245,6 +294,7 @@ async def handle_publish_job(payload: dict) -> None:
                 discussion_entity=discussion_entity,
                 message=draft.content or "",
                 comment_to=comment_to,
+                reply_to=reply_to,
             )
         except (FloodWaitError, AccountCooldownError) as exc:
             wait_seconds = (
@@ -253,13 +303,16 @@ async def handle_publish_job(payload: dict) -> None:
                 else 0
             )
             if isinstance(exc, FloodWaitError):
+                multiplier = await bump_flood_streak(account.id, "comment")
+                effective_wait = wait_seconds * multiplier
                 await create_cooldown(
                     session,
                     account_id=account.id,
                     scope=CooldownScope.comment,
-                    wait_seconds=wait_seconds,
-                    source_error=str(exc),
+                    wait_seconds=effective_wait,
+                    source_error=f"{exc} (streak x{multiplier})",
                 )
+                wait_seconds = effective_wait
                 reloaded = await session.get(PublishJob, job_id)
                 if reloaded and await try_reassign_publish_after_flood(
                     session,
@@ -309,6 +362,8 @@ async def handle_publish_job(payload: dict) -> None:
                     jok.locked_at = None
                     jok.worker_id = None
                     aok.last_seen_at = utcnow()
+                    await incr_quota(account.id, "comments")
+                    await reset_flood_streak(account.id, "comment")
                     await log_event(
                         s_ok,
                         event_type=SystemEventType.publish_sent,
@@ -406,6 +461,32 @@ async def handle_join_job(payload: dict) -> None:
         return
 
     async with SessionLocal() as session:
+        settings = get_settings()
+        account_obj = await session.get(Account, account_id)
+        join_limit = (
+            effective_limit(account_obj, "joins", settings)
+            if account_obj
+            else settings.daily_join_limit
+        )
+        join_check = await check_quota(account_id, "joins", join_limit)
+        if not join_check.allowed:
+            logger.warning(
+                "Join job skipped for account %s: daily quota %s/%s",
+                account_id,
+                join_check.current,
+                join_check.limit,
+            )
+            await log_event(
+                session,
+                event_type=SystemEventType.system_error,
+                level=EventLevel.warning,
+                message="Daily join quota exceeded",
+                entity_type="account",
+                entity_id=str(account_id),
+                payload={"current": join_check.current, "limit": join_check.limit},
+            )
+            await session.commit()
+            return
         account = await get_account(session, account_id)
         if account.status == AccountStatus.cooldown:
             logger.warning(
@@ -448,6 +529,7 @@ async def handle_join_job(payload: dict) -> None:
                 proxy=proxy,
                 invite_link=target,
             )
+        await incr_quota(account_id, "joins")
     except AccountCooldownError as exc:
         logger.warning(
             "Join job blocked by cooldown for account %s: %s", account_id, exc
@@ -493,7 +575,7 @@ async def account_health_loop() -> None:
                     prof = profile
                     sb = a_sess.session_blob
                     pr = proxy
-                await gateway.ping_account(
+                ping = await gateway.ping_account(
                     account=acct,
                     profile=prof,
                     session_blob=sb,
@@ -504,6 +586,9 @@ async def account_health_loop() -> None:
                     if a2:
                         a2.health_checked_at = utcnow()
                         a2.last_seen_at = utcnow()
+                        if ping.user_id is not None:
+                            a2.telegram_user_id = ping.user_id
+                        a2.is_premium = ping.is_premium
                     await log_event(
                         s2,
                         event_type=SystemEventType.account_health_check,

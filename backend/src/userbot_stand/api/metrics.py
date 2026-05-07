@@ -7,10 +7,21 @@ from fastapi import APIRouter, Header, HTTPException, Response, status
 from userbot_stand.config import get_settings
 
 try:
-    from prometheus_client import CONTENT_TYPE_LATEST, generate_latest, REGISTRY
+    from prometheus_client import CONTENT_TYPE_LATEST, Counter, generate_latest, REGISTRY
 except ImportError:
     CONTENT_TYPE_LATEST = "text/plain"
     REGISTRY = None
+    Counter = None  # type: ignore[assignment]
+
+
+events_total: object = None
+if Counter is not None:
+    events_total = Counter(
+        "userbot_events_total",
+        "Total system events recorded by log_event(), labelled by type and level.",
+        labelnames=("event_type", "level"),
+    )
+
 
 router = APIRouter()
 

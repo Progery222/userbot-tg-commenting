@@ -62,6 +62,13 @@ class TelegramTargetValidationResult:
     discussion_title: str | None
 
 
+@dataclass
+class TelegramPingResult:
+    user_id: int | None
+    is_premium: bool
+    username: str | None = None
+
+
 class TelegramGateway:
     def __init__(self) -> None:
         self.settings = get_settings()
@@ -85,6 +92,10 @@ class TelegramGateway:
     def _build_proxy(self, proxy: OutboundProxy | None) -> tuple | None:
         if proxy is None:
             return None
+        if proxy.type.value == "mtproto":
+            # Telethon expects a 3-tuple `(host, port, secret_hex)` together with the
+            # MTProxy `connection_class`. Caller must wire the connection on the client.
+            return (proxy.host, proxy.port, getattr(proxy, "secret", None) or "")
         proxy_type = socks.SOCKS5 if proxy.type.value == "socks5" else socks.HTTP
         return (
             proxy_type,
@@ -122,6 +133,17 @@ class TelegramGateway:
             system_lang_code=profile.system_lang_code or profile.lang_code,
             proxy=self._build_proxy(proxy),
         )
+        if proxy is not None and proxy.type.value == "mtproto":
+            try:
+                from telethon.network.connection.tcpmtproxy import (
+                    ConnectionTcpMTProxyRandomizedIntermediate,
+                )
+
+                client_kw["connection"] = ConnectionTcpMTProxyRandomizedIntermediate
+            except ImportError:
+                logger.warning(
+                    "Telethon MTProxy connection class missing; falling back"
+                )
         sig = inspect.signature(TelegramClient.__init__)
         if (
             "lang_pack" in sig.parameters
@@ -264,6 +286,7 @@ class TelegramGateway:
         discussion_entity: str,
         message: str,
         comment_to: int | None,
+        reply_to: int | None = None,
     ) -> TelegramPublishResult:
         client = self.build_client(
             account=account, profile=profile, session_blob=session_blob, proxy=proxy
@@ -274,6 +297,7 @@ class TelegramGateway:
                 entity=discussion_entity,
                 text=message,
                 comment_to=comment_to,
+                reply_to=reply_to,
             )
         return TelegramPublishResult(telegram_message_id=str(result.id))
 
@@ -310,14 +334,19 @@ class TelegramGateway:
         profile: ClientProfile,
         session_blob: bytes | None,
         proxy: OutboundProxy | None,
-    ) -> None:
-        """Lightweight session check via get_me(). Raises on fatal RPC errors."""
+    ) -> TelegramPingResult:
+        """Lightweight session check via get_me(). Returns id, premium flag, username."""
         client = self.build_client(
             account=account, profile=profile, session_blob=session_blob, proxy=proxy
         )
         await client.connect()
         try:
-            await client.get_me()
+            me = await client.get_me()
+            return TelegramPingResult(
+                user_id=getattr(me, "id", None),
+                is_premium=bool(getattr(me, "premium", False)),
+                username=getattr(me, "username", None),
+            )
         finally:
             await client.disconnect()
 

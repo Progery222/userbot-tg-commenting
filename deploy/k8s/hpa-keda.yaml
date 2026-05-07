@@ -1,0 +1,66 @@
+# KEDA-driven autoscaling. Apply only after `kubectl apply -f https://github.com/kedacore/keda/releases/download/v2.16.0/keda-2.16.0.yaml`.
+# Two ScaledObjects:
+#   * automation-worker — scales on Redis `queue:draft_requests` length.
+#   * telegram-worker   — scales on Redis `queue:publish_jobs` length (single replica is the floor:
+#                         listeners are sticky, but extra replicas help drain publish bursts).
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: automation-worker-scaler
+  namespace: userbot-stand
+spec:
+  scaleTargetRef:
+    kind: Deployment
+    name: automation-worker
+  minReplicaCount: 1
+  maxReplicaCount: 10
+  pollingInterval: 15
+  cooldownPeriod: 120
+  triggers:
+    - type: redis
+      metadata:
+        address: redis:6379
+        listName: queue:draft_requests
+        listLength: "20"     # spawn one extra pod per 20 pending items
+---
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: telegram-worker-scaler
+  namespace: userbot-stand
+spec:
+  scaleTargetRef:
+    kind: Deployment
+    name: telegram-worker
+  minReplicaCount: 1
+  maxReplicaCount: 4
+  pollingInterval: 15
+  cooldownPeriod: 180
+  triggers:
+    - type: redis
+      metadata:
+        address: redis:6379
+        listName: queue:publish_jobs
+        listLength: "30"
+---
+# Native CPU-based HPA for the stateless API.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api
+  namespace: userbot-stand
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: api
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70

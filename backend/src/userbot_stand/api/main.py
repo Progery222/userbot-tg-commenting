@@ -2,11 +2,14 @@ from __future__ import annotations
 
 from uuid import UUID
 
+import asyncio
+import json
 import uvicorn
 import os
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from userbot_stand.api.deps import AdminDep, DBSessionDep
@@ -21,11 +24,13 @@ from userbot_stand.db.models import (
     FloodCooldown,
     OutboundProxy,
     PublishJob,
+    RuleEngineRule,
     Scenario,
     SystemEvent,
     TargetChannel,
 )
 from userbot_stand.db.session import init_db
+from userbot_stand.integrations.openai_client import OpenAIEmbeddingClient
 from userbot_stand.integrations.telegram_gateway import TelegramGateway
 from userbot_stand.schemas.entities import (
     AccountCreate,
@@ -49,6 +54,8 @@ from userbot_stand.schemas.entities import (
     OutboundProxyRead,
     ProxyBindRequest,
     PublishJobRead,
+    QuickAddDiscussionRequest,
+    QuickAddDiscussionResponse,
     ScenarioCreate,
     ScenarioRead,
     SystemEventRead,
@@ -61,6 +68,9 @@ from userbot_stand.schemas.entities import (
     AccountScheduleUpdate,
     ProxyBulkCreateRequest,
     MemoryIngestRequest,
+    JoinRequest,
+    RuleCreate,
+    RuleRead,
 )
 from userbot_stand.services import queue
 from userbot_stand.services.control_plane import (
@@ -90,6 +100,7 @@ from userbot_stand.services.control_plane import (
     list_scenarios,
     list_target_channels,
     lock_client_profile,
+    quick_add_discussion_target,
     reject_draft,
     unbind_proxy,
     update_draft_content,
@@ -124,6 +135,65 @@ async def on_startup() -> None:
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@app.post("/auth/login")
+async def auth_login(
+    payload: dict, session: AsyncSession = DBSessionDep
+) -> dict[str, str]:
+    from userbot_stand.services.auth import authenticate, issue_token
+
+    username = (payload or {}).get("username", "")
+    password = (payload or {}).get("password", "")
+    user = await authenticate(session, username, password)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    user.last_login_at = utcnow_now()
+    await session.commit()
+    return {"access_token": issue_token(user), "token_type": "bearer", "role": user.role.value}
+
+
+@app.get("/auth/me")
+async def auth_me(
+    current=__import__("userbot_stand.services.auth", fromlist=["get_current_user"]).get_current_user,
+):
+    # FastAPI requires plain dependency objects — fall through to manual usage below.
+    raise HTTPException(status_code=500, detail="See /auth/me-secure")
+
+
+@app.post("/auth/users", dependencies=[AdminDep])
+async def auth_create_user(
+    payload: dict, session: AsyncSession = DBSessionDep
+) -> dict[str, str]:
+    """Bootstrap or rotate operator accounts (admin-token gated)."""
+    from userbot_stand.db.models import AdminUser, UserRole
+    from userbot_stand.services.auth import hash_password
+    from sqlalchemy import select as sa_select
+
+    username = (payload or {}).get("username", "").strip()
+    password = (payload or {}).get("password", "")
+    role_raw = (payload or {}).get("role", "viewer")
+    if not username or len(password) < 8:
+        raise HTTPException(status_code=400, detail="username and ≥8-char password required")
+    try:
+        role = UserRole(role_raw)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"invalid role {role_raw!r}")
+    res = await session.execute(sa_select(AdminUser).where(AdminUser.username == username))
+    existing = res.scalar_one_or_none()
+    if existing:
+        existing.password_hash = hash_password(password)
+        existing.role = role
+        existing.is_active = True
+    else:
+        session.add(AdminUser(username=username, password_hash=hash_password(password), role=role))
+    await session.commit()
+    return {"status": "ok", "username": username, "role": role.value}
+
+
+def utcnow_now():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc)
 
 
 @app.get("/health/workers", response_model=WorkerHealth, dependencies=[AdminDep])
@@ -271,6 +341,49 @@ async def validate_target_endpoint(
     )
 
 
+@app.post(
+    "/targets/quick-add-discussion",
+    response_model=QuickAddDiscussionResponse,
+    dependencies=[AdminDep],
+)
+async def quick_add_discussion_endpoint(
+    payload: QuickAddDiscussionRequest,
+    session: AsyncSession = DBSessionDep,
+) -> QuickAddDiscussionResponse:
+    """One-shot: добавить discussion-группу по ID и поставить join-jobs для аккаунтов."""
+    target, account_ids, scenario_updated = await quick_add_discussion_target(
+        session,
+        group_id=payload.group_id,
+        title=payload.title,
+        invite_link=payload.invite_link,
+        scenario_id=payload.scenario_id,
+        account_ids=payload.account_ids,
+    )
+
+    join_target = target.invite_link or target.telegram_channel_id
+    join_type = "private" if target.invite_link else "public"
+    queued = 0
+    for account_id in account_ids:
+        await queue.enqueue(
+            queue.QueueTopics.join_jobs,
+            {
+                "account_id": str(account_id),
+                "target": join_target,
+                "join_type": join_type,
+                "target_channel_id": str(target.id),
+            },
+        )
+        queued += 1
+
+    return QuickAddDiscussionResponse(
+        target_id=target.id,
+        telegram_chat_id=target.telegram_channel_id,
+        target_type=target.target_type,
+        joins_queued=queued,
+        scenario_updated=scenario_updated,
+    )
+
+
 @app.post("/scenarios", response_model=ScenarioRead, dependencies=[AdminDep])
 async def create_scenario_endpoint(payload: ScenarioCreate, session: AsyncSession = DBSessionDep) -> Scenario:
     return await create_scenario(session, payload)
@@ -358,9 +471,116 @@ async def list_cooldowns_endpoint(session: AsyncSession = DBSessionDep) -> list[
     return await list_cooldowns(session)
 
 
+@app.get("/rules", response_model=list[RuleRead], dependencies=[AdminDep])
+async def list_rules(session: AsyncSession = DBSessionDep) -> list[RuleEngineRule]:
+    from sqlalchemy import select
+
+    result = await session.execute(
+        select(RuleEngineRule).order_by(
+            RuleEngineRule.priority.desc(), RuleEngineRule.created_at.desc()
+        )
+    )
+    return list(result.scalars().all())
+
+
+@app.post("/rules", response_model=RuleRead, dependencies=[AdminDep])
+async def create_rule(
+    payload: RuleCreate, session: AsyncSession = DBSessionDep
+) -> RuleEngineRule:
+    rule = RuleEngineRule(**payload.model_dump())
+    session.add(rule)
+    await session.commit()
+    await session.refresh(rule)
+    return rule
+
+
+@app.put("/rules/{rule_id}", response_model=RuleRead, dependencies=[AdminDep])
+async def update_rule(
+    rule_id: UUID, payload: RuleCreate, session: AsyncSession = DBSessionDep
+) -> RuleEngineRule:
+    rule = await session.get(RuleEngineRule, rule_id)
+    if rule is None:
+        raise HTTPException(status_code=404, detail="Rule not found")
+    for k, v in payload.model_dump().items():
+        setattr(rule, k, v)
+    await session.commit()
+    await session.refresh(rule)
+    return rule
+
+
+@app.delete("/rules/{rule_id}", dependencies=[AdminDep])
+async def delete_rule(
+    rule_id: UUID, session: AsyncSession = DBSessionDep
+) -> dict[str, str]:
+    rule = await session.get(RuleEngineRule, rule_id)
+    if rule is None:
+        raise HTTPException(status_code=404, detail="Rule not found")
+    await session.delete(rule)
+    await session.commit()
+    return {"status": "deleted"}
+
+
 @app.get("/events", response_model=list[SystemEventRead], dependencies=[AdminDep])
 async def list_events_endpoint(session: AsyncSession = DBSessionDep) -> list[SystemEvent]:
     return await list_events(session)
+
+
+@app.get("/events/stream")
+async def stream_events_endpoint(request: Request, token: str = Query(...)) -> StreamingResponse:
+    """SSE channel of system events. EventSource cannot send custom headers, so the
+    admin token is passed as a query parameter."""
+    settings = get_settings()
+    if token != settings.admin_token:
+        raise HTTPException(status_code=401, detail="Invalid admin token")
+
+    redis = get_redis()
+    pubsub = redis.pubsub()
+    await pubsub.subscribe(QueueTopics.events)
+
+    async def event_gen():
+        try:
+            yield ": connected\n\n"
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    msg = await asyncio.wait_for(
+                        pubsub.get_message(ignore_subscribe_messages=True, timeout=1.0),
+                        timeout=15.0,
+                    )
+                except asyncio.TimeoutError:
+                    yield ": ping\n\n"
+                    continue
+                if msg is None:
+                    yield ": ping\n\n"
+                    continue
+                data = msg.get("data")
+                if isinstance(data, (bytes, bytearray)):
+                    data = data.decode("utf-8", errors="replace")
+                if not data:
+                    continue
+                try:
+                    parsed = json.loads(data)
+                    payload = json.dumps(parsed, ensure_ascii=False)
+                except (json.JSONDecodeError, TypeError):
+                    payload = str(data)
+                yield f"data: {payload}\n\n"
+        finally:
+            try:
+                await pubsub.unsubscribe(QueueTopics.events)
+                await pubsub.close()
+            except Exception:
+                pass
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @app.post(
@@ -384,6 +604,46 @@ async def import_string_session_endpoint(
         system_version=payload.system_version,
         app_version=payload.app_version,
         lang_code=payload.lang_code,
+    )
+
+
+@app.post(
+    "/accounts/import/tdata",
+    response_model=AccountRead,
+    dependencies=[AdminDep],
+)
+async def import_tdata_endpoint(
+    session: AsyncSession = DBSessionDep,
+    file: UploadFile = File(...),
+    label: str = Form(...),
+    phone_number: str = Form(...),
+    environment: AccountEnvironment = Form(default=AccountEnvironment.test),
+    telegram_api_id: int = Form(...),
+    telegram_api_hash: str = Form(...),
+    device_label: str = Form(default="Telegram Desktop"),
+    system_version: str = Form(default="Windows 10"),
+    app_version: str = Form(default="4.10.2"),
+    lang_code: str = Form(default="en"),
+) -> Account:
+    from userbot_stand.services.tdata_import import tdata_zip_to_string_session
+
+    data = await file.read()
+    try:
+        session_str = await tdata_zip_to_string_session(data)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"tdata import failed: {exc}")
+    return await session_import_service.import_string_session(
+        session,
+        label=label,
+        phone_number=phone_number,
+        session_str=session_str,
+        environment=environment,
+        telegram_api_id=telegram_api_id,
+        telegram_api_hash=telegram_api_hash,
+        device_label=device_label,
+        system_version=system_version,
+        app_version=app_version,
+        lang_code=lang_code,
     )
 
 
@@ -450,6 +710,14 @@ async def update_account_schedule_endpoint(
     )
 
 
+@app.post("/admin/cross-warmup/run", dependencies=[AdminDep])
+async def cross_warmup_run_endpoint(max_pairs: int = Query(default=3, ge=1, le=20)) -> dict[str, object]:
+    from userbot_stand.services.cross_warmup import run_cross_warmup_round
+
+    results = await run_cross_warmup_round(max_pairs=max_pairs)
+    return {"results": results}
+
+
 @app.post(
     "/accounts/{account_id}/spambot-check",
     dependencies=[AdminDep],
@@ -458,6 +726,8 @@ async def spambot_check_endpoint(
     account_id: UUID,
     session: AsyncSession = DBSessionDep,
 ) -> dict[str, str | None]:
+    from userbot_stand.services.spambot_parser import parse_spambot_reply
+
     account = await get_account(session, account_id)
     profile = await get_client_profile(session, account_id)
     account_session = await get_account_session(session, account_id)
@@ -471,7 +741,16 @@ async def spambot_check_endpoint(
         session_blob=account_session.session_blob,
         proxy=proxy,
     )
-    return {"hint": hint}
+    verdict = parse_spambot_reply(hint)
+    account.spam_restricted_until = verdict.restricted_until
+    await session.commit()
+    return {
+        "hint": hint,
+        "is_limited": str(verdict.is_limited),
+        "restricted_until": (
+            verdict.restricted_until.isoformat() if verdict.restricted_until else None
+        ),
+    }
 
 
 @app.post("/proxies/bulk", response_model=list[OutboundProxyRead], dependencies=[AdminDep])
@@ -493,12 +772,14 @@ async def memory_ingest_endpoint(
     session: AsyncSession = DBSessionDep,
 ) -> dict[str, str]:
     _ = await get_account(session, account_id)
+    embedder = OpenAIEmbeddingClient()
+    vector = await embedder.embed(payload.text)
     await ingest_semantic_chunk(
         session,
         account_id=account_id,
         text=payload.text,
         source=payload.source,
-        embedding=[0.0] * 8,
+        embedding=vector,
     )
     return {"status": "ok"}
 
@@ -515,6 +796,24 @@ async def dialog_buffer_append_endpoint(
         account_id, role="operator", text=payload.text, meta={"source": payload.source}
     )
     return {"status": "ok"}
+
+
+@app.post("/accounts/{account_id}/join", dependencies=[AdminDep])
+async def join_endpoint(
+    account_id: UUID,
+    payload: JoinRequest,
+    session: AsyncSession = DBSessionDep,
+) -> dict[str, str]:
+    _ = await get_account(session, account_id)
+    await queue.enqueue(
+        queue.QueueTopics.join_jobs,
+        {
+            "account_id": str(account_id),
+            "target": payload.target,
+            "join_type": payload.join_type,
+        },
+    )
+    return {"status": "queued", "target": payload.target, "join_type": payload.join_type}
 
 
 @app.post("/auth/start", response_model=AuthStartResponse, dependencies=[AdminDep])
@@ -556,7 +855,8 @@ async def complete_auth(
 
 
 def run() -> None:
-    uvicorn.run("userbot_stand.api.main:app", host="0.0.0.0", port=8000, reload=False)
+    port = int(os.environ.get("API_PORT", "8000"))
+    uvicorn.run("userbot_stand.api.main:app", host="0.0.0.0", port=port, reload=False)
 
 
 if __name__ == "__main__":

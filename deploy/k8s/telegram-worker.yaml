@@ -1,0 +1,25 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: telegram-worker
+  namespace: userbot-stand
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: telegram-worker
+  template:
+    metadata:
+      labels:
+        app: telegram-worker
+    spec:
+      containers:
+        - name: telegram-worker
+          image: ghcr.io/your-org/userbot-stand/api:latest
+          command: ["python", "-m", "userbot_stand.worker.telegram_worker"]
+          envFrom:
+            - configMapRef: { name: userbot-config }
+            - secretRef:    { name: userbot-secrets }
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits:   { cpu: "1",  memory: 1Gi }

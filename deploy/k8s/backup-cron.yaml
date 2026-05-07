@@ -1,0 +1,63 @@
+# Daily 02:00 UTC pg_dump → S3. Mounts `backup-creds` Secret with PGPASSWORD,
+# AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY. Tweak schedule/retention as needed.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-backup
+  namespace: userbot-stand
+spec:
+  schedule: "0 2 * * *"
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: pg-backup
+              image: postgres:16-alpine
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  apk add --no-cache aws-cli bash >/dev/null
+                  bash /scripts/backup_postgres.sh
+              env:
+                - { name: PGHOST,     value: postgres }
+                - { name: PGPORT,     value: "5432" }
+                - { name: PGUSER,     value: userbot }
+                - { name: PGDATABASE, value: userbot_stand }
+                - name: PGPASSWORD
+                  valueFrom: { secretKeyRef: { name: backup-creds, key: PGPASSWORD } }
+                - name: S3_BUCKET
+                  valueFrom: { secretKeyRef: { name: backup-creds, key: S3_BUCKET, optional: true } }
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom: { secretKeyRef: { name: backup-creds, key: AWS_ACCESS_KEY_ID, optional: true } }
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom: { secretKeyRef: { name: backup-creds, key: AWS_SECRET_ACCESS_KEY, optional: true } }
+              volumeMounts:
+                - { name: scripts, mountPath: /scripts }
+                - { name: backups, mountPath: /backups }
+          volumes:
+            - name: scripts
+              configMap:
+                name: backup-scripts
+                defaultMode: 0755
+            - name: backups
+              emptyDir: {}
+---
+# Mount-source for the backup_postgres.sh script. Refresh with:
+#   kubectl create configmap backup-scripts -n userbot-stand \
+#     --from-file=backup_postgres.sh=scripts/backup_postgres.sh \
+#     --dry-run=client -o yaml | kubectl apply -f -
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: backup-scripts
+  namespace: userbot-stand
+data:
+  backup_postgres.sh: |
+    # Replaced at deploy time — see kubectl create configmap above.
+    echo "configure scripts via kubectl create configmap"; exit 1

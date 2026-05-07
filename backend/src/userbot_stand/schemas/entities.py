@@ -14,6 +14,7 @@ from userbot_stand.db.models import (
     EventLevel,
     ProxyType,
     PublishJobStatus,
+    TargetType,
     TargetValidationStatus,
 )
 
@@ -27,6 +28,8 @@ class AccountCreate(BaseModel):
     phone_number: str
     environment: AccountEnvironment = AccountEnvironment.test
     is_canary: bool = False
+    telegram_api_id: int | None = None
+    telegram_api_hash: str | None = None
 
 
 class AccountRead(ORMModel):
@@ -125,10 +128,44 @@ class TargetChannelRead(ORMModel):
     telegram_channel_id: str
     username: str | None
     is_active: bool
+    target_type: TargetType = TargetType.channel
+    invite_link: str | None = None
     validation_status: TargetValidationStatus
     validated_at: datetime | None
     last_validation_error: str | None
     created_at: datetime
+
+
+class QuickAddDiscussionRequest(BaseModel):
+    """Add a discussion-group target by ID/username; auto-queues join for accounts."""
+
+    group_id: str = Field(
+        ...,
+        min_length=1,
+        description="Discussion group identifier: numeric ID '-100…', '@username' or t.me link",
+    )
+    title: str | None = Field(default=None, max_length=255)
+    invite_link: str | None = Field(
+        default=None,
+        description="Required only for private groups (https://t.me/+hash)",
+    )
+    scenario_id: UUID | None = Field(
+        default=None,
+        description="If provided, target is appended to this scenario's channel_ids",
+    )
+    account_ids: list[UUID] = Field(
+        default_factory=list,
+        description="Accounts to enqueue join for. If empty and scenario_id is set, "
+        "uses scenario.account_ids. If both empty, no joins are queued.",
+    )
+
+
+class QuickAddDiscussionResponse(BaseModel):
+    target_id: UUID
+    telegram_chat_id: str
+    target_type: TargetType
+    joins_queued: int
+    scenario_updated: bool
 
 
 class ScenarioCreate(BaseModel):
@@ -140,6 +177,7 @@ class ScenarioCreate(BaseModel):
     allow_reassignment_on_block: bool = False
     channel_ids: list[UUID] = Field(default_factory=list)
     account_ids: list[UUID] = Field(default_factory=list)
+    account_tags: list[str] = Field(default_factory=list)
 
 
 class ScenarioRead(ORMModel):
@@ -153,6 +191,7 @@ class ScenarioRead(ORMModel):
     is_active: bool
     channel_ids: list[str]
     account_ids: list[str]
+    account_tags: list[str]
     created_at: datetime
     updated_at: datetime
 
@@ -321,10 +360,50 @@ class SessionStringImportRequest(BaseModel):
 class ProxyBulkCreateRequest(BaseModel):
     lines: str = Field(
         ...,
-        description="One proxy per line: host:port or host:port:user:pass",
+        description=(
+            "One proxy per line. SOCKS5/HTTP: host:port[:user:pass]. "
+            "MTProto: mtproto host:port:secret_hex (prefix `mtproto`)."
+        ),
     )
 
 
 class MemoryIngestRequest(BaseModel):
     text: str = Field(min_length=1, max_length=8000)
     source: str = Field(default="dialog", max_length=32)
+
+
+class JoinRequest(BaseModel):
+    target: str = Field(
+        ...,
+        min_length=1,
+        description="Channel/group username (e.g. '@channel') for public join, or invite link for private",
+    )
+    join_type: Literal["public", "private"] = Field(default="public")
+
+
+class RuleCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    description: str | None = None
+    is_active: bool = True
+    priority: int = 100
+    trigger: dict[str, Any] = Field(
+        default_factory=dict,
+        description='Examples: {"type":"OnNewPost"}, {"type":"OnNewPrivateMessage"}, {"type":"OnMention"}',
+    )
+    conditions: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description='Each: {"type":"regex","field":"text","pattern":"..."} or {"type":"time_window","start":"08:00","end":"22:00"}',
+    )
+    actions: list[dict[str, Any]] = Field(
+        default_factory=list,
+        description='Each: {"type":"LLMReply","prompt_template":"...","max_parts":3} or {"type":"JoinChat","target":"@..."} or {"type":"Ignore"}',
+    )
+    account_tags: list[str] = Field(default_factory=list)
+
+
+class RuleRead(RuleCreate):
+    id: UUID
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)

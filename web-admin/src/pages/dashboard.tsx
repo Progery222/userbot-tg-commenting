@@ -6,6 +6,7 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
 import {
   Users,
@@ -311,6 +312,54 @@ export function DashboardPage() {
           status={accountsInCooldownTotal > 0 ? "warning" : "healthy"}
         />
       </div>
+
+      {/* Connected accounts quick-view */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <Users className="h-4 w-4 text-primary" />
+            Connected accounts
+          </CardTitle>
+          <CardDescription>
+            Live Telegram sessions registered in the stand.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          {accounts.length === 0 ? (
+            <div className="text-sm text-muted-foreground">No accounts yet.</div>
+          ) : (
+            <div className="space-y-2">
+              {accounts.map((acc) => (
+                <div
+                  key={acc.id}
+                  className="flex items-center justify-between rounded-md border px-3 py-2"
+                >
+                  <div className="flex flex-col">
+                    <span className="font-medium">{acc.label}</span>
+                    <span
+                      className="text-xs text-muted-foreground font-mono cursor-pointer select-all"
+                      title="Tap to copy"
+                      onClick={() => navigator.clipboard?.writeText(acc.phone_number)}
+                    >
+                      {acc.phone_number}
+                    </span>
+                  </div>
+                  <Badge
+                    variant={acc.status === "connected" ? "default" : "outline"}
+                    className={
+                      acc.status === "connected"
+                        ? "bg-emerald-600/10 text-emerald-700 dark:text-emerald-400"
+                        : ""
+                    }
+                  >
+                    {acc.status}
+                  </Badge>
+                </div>
+              ))}
+            </div>
+          )}
+        </CardContent>
+      </Card>
 
       {/* Middle section: Events + Scenarios */}
       <div className="grid gap-4 lg:grid-cols-3">

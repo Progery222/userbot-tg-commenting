@@ -6,6 +6,11 @@ node_modules/
 dist/
 build/
 .env
+.env.local
+.env.*.local
+*.session
+.omc/
+.claude/
 *.pyc
 *.pyo
 *.pyd

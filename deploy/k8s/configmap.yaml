@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: userbot-config
+  namespace: userbot-stand
+data:
+  DATABASE_URL: "postgresql+asyncpg://userbot:userbot@postgres:5432/userbot_stand"
+  REDIS_URL: "redis://redis:6379/0"
+  PRODUCTION_ACTIONS_ENABLED: "true"
+  OPENAI_MODEL: "gpt-4.1-mini"
+  OPENAI_EMBEDDING_MODEL: "text-embedding-3-small"
+  OPENAI_EMBEDDING_DIM: "1536"
+  CORS_ALLOW_ORIGINS: "https://admin.example.com"
+  GLOBAL_MSG_PER_SECOND: "25"
+  GLOBAL_MSG_PER_MINUTE: "1200"
+  DAILY_JOIN_LIMIT: "8"
+  DAILY_MESSAGE_LIMIT: "400"
+  DAILY_COMMENT_LIMIT: "80"

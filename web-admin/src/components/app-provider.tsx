@@ -1,6 +1,10 @@
-import { createContext, useContext, useState, useCallback } from "react";
+import { createContext, useContext, useEffect, useRef, useState, useCallback } from "react";
 import type { AppData } from "@/lib/api";
 import { loadAllData } from "@/lib/api";
+
+const API_BASE =
+  (import.meta.env.VITE_API_BASE_URL as string | undefined) ??
+  "http://localhost:8080";
 
 interface AppState {
   data: AppData | null;
@@ -39,6 +43,33 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setLoading(false);
     }
   }, [adminToken]);
+
+  const refreshDebounceRef = useRef<number | null>(null);
+  const scheduleRefresh = useCallback(() => {
+    if (refreshDebounceRef.current !== null) {
+      window.clearTimeout(refreshDebounceRef.current);
+    }
+    refreshDebounceRef.current = window.setTimeout(() => {
+      void refresh();
+      refreshDebounceRef.current = null;
+    }, 350);
+  }, [refresh]);
+
+  useEffect(() => {
+    if (!adminToken) return;
+    const url = `${API_BASE}/events/stream?token=${encodeURIComponent(adminToken)}`;
+    const es = new EventSource(url);
+    es.onmessage = () => scheduleRefresh();
+    es.onerror = () => {
+      // EventSource auto-reconnects; ignore transient errors
+    };
+    return () => {
+      es.close();
+      if (refreshDebounceRef.current !== null) {
+        window.clearTimeout(refreshDebounceRef.current);
+      }
+    };
+  }, [adminToken, scheduleRefresh]);
 
   return (
     <AppContext.Provider

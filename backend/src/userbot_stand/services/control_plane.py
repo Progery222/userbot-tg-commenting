@@ -35,6 +35,7 @@ from userbot_stand.db.models import (
     SystemEvent,
     SystemEventType,
     TargetChannel,
+    TargetType,
     TargetValidationStatus,
     utcnow,
 )
@@ -85,6 +86,41 @@ async def log_event(
     )
     session.add(event)
     await session.flush()
+    try:
+        from userbot_stand.services import queue as queue_service
+
+        await queue_service.publish_event(
+            {
+                "event_type": event_type.value,
+                "level": level.value,
+                "message": message,
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+                "created_at": event.created_at.isoformat() if event.created_at else None,
+            }
+        )
+    except Exception:
+        pass
+    try:
+        from userbot_stand.api.metrics import events_total
+
+        if events_total is not None:
+            events_total.labels(event_type=event_type.value, level=level.value).inc()
+    except Exception:
+        pass
+    try:
+        from userbot_stand.services.alerts import maybe_alert
+
+        await maybe_alert(
+            event_type=event_type.value,
+            level=level.value,
+            message=message,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            payload=payload,
+        )
+    except Exception:
+        pass
     return event
 
 
@@ -95,6 +131,12 @@ async def create_account(session: AsyncSession, payload: AccountCreate) -> Accou
         environment=payload.environment,
         status=AccountStatus.new,
         is_canary=payload.is_canary,
+        telegram_api_id=payload.telegram_api_id,
+        telegram_api_hash_enc=(
+            encrypt_bytes(payload.telegram_api_hash.encode("utf-8"))
+            if payload.telegram_api_hash
+            else None
+        ),
     )
     session.add(account)
     session.add(AccountSession(account=account))
@@ -266,6 +308,31 @@ async def bind_proxy(
             status_code=status.HTTP_409_CONFLICT,
             detail="Cannot bind disabled proxy to production account",
         )
+
+    try:
+        from userbot_stand.services.geo import validate_proxy_for_phone
+
+        geo = await validate_proxy_for_phone(account.phone_number, proxy.host)
+        if not geo.matches and geo.reason == "country-mismatch":
+            await log_event(
+                session,
+                event_type=SystemEventType.system_error,
+                level=EventLevel.warning,
+                message=(
+                    f"Proxy country {geo.proxy_country} does not match phone "
+                    f"country {geo.phone_country} for account {account.label}"
+                ),
+                entity_type="account",
+                entity_id=str(account_id),
+                payload={
+                    "phone_country": geo.phone_country,
+                    "proxy_country": geo.proxy_country,
+                    "proxy_id": str(proxy_id),
+                },
+            )
+    except Exception:
+        pass
+
     binding_result = await session.execute(
         select(AccountProxyBinding).where(AccountProxyBinding.account_id == account_id)
     )
@@ -390,6 +457,7 @@ async def create_scenario(session: AsyncSession, payload: ScenarioCreate) -> Sce
         allow_reassignment_on_block=payload.allow_reassignment_on_block,
         channel_ids=[str(item) for item in payload.channel_ids],
         account_ids=[str(item) for item in payload.account_ids],
+        account_tags=list(payload.account_tags or []),
     )
     session.add(scenario)
     await session.commit()
@@ -1048,6 +1116,136 @@ async def update_account_schedule(
     await session.commit()
     await session.refresh(account)
     return account
+
+
+def normalize_discussion_input(
+    raw: str,
+) -> tuple[str, str | None, str | None]:
+    """Parse user-entered group reference.
+
+    Returns (telegram_id_or_username, username_or_none, invite_link_or_none).
+    Accepted forms:
+      -100123…           → numeric supergroup id
+      123…               → numeric supergroup id (will be normalized to -100…)
+      @name | name       → public username
+      https://t.me/name  → public username
+      https://t.me/+hash → invite link (private)
+    """
+    text = (raw or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Empty group identifier")
+
+    if "t.me/" in text or "telegram.me/" in text:
+        tail = text.rsplit("/", 1)[-1]
+        if tail.startswith("+") or tail.startswith("joinchat"):
+            return text, None, text
+        return tail.lstrip("@"), tail.lstrip("@"), None
+
+    if text.startswith("@"):
+        uname = text[1:]
+        return uname, uname, None
+
+    digits = text.lstrip("-")
+    if digits.isdigit():
+        if text.startswith("-100"):
+            return text, None, None
+        if text.startswith("-"):
+            return text, None, None
+        return f"-100{text}", None, None
+
+    return text, text, None
+
+
+async def quick_add_discussion_target(
+    session: AsyncSession,
+    *,
+    group_id: str,
+    title: str | None,
+    invite_link: str | None,
+    scenario_id: UUID | None,
+    account_ids: list[UUID],
+) -> tuple[TargetChannel, list[UUID], bool]:
+    """Create a discussion-group target and return (target, joinable_account_ids, scenario_updated).
+
+    Caller is responsible for enqueueing join_jobs for the returned account_ids.
+    """
+    normalized_id, username, link_from_input = normalize_discussion_input(group_id)
+    final_invite = invite_link or link_from_input
+
+    existing_result = await session.execute(
+        select(TargetChannel).where(
+            TargetChannel.telegram_channel_id == normalized_id
+        )
+    )
+    existing = existing_result.scalar_one_or_none()
+    scenario_updated = False
+
+    if existing is not None:
+        target = existing
+        if title and not target.title:
+            target.title = title
+        if username and not target.username:
+            target.username = username
+        if final_invite and not target.invite_link:
+            target.invite_link = final_invite
+    else:
+        target = TargetChannel(
+            title=title or username or normalized_id,
+            telegram_channel_id=normalized_id,
+            username=username,
+            target_type=TargetType.discussion_group,
+            invite_link=final_invite,
+            is_active=True,
+            validation_status=TargetValidationStatus.valid,
+            validated_at=utcnow(),
+        )
+        session.add(target)
+        await session.flush()
+
+    discussion = await session.get(DiscussionTarget, target.id)
+    if discussion is None:
+        discussion = DiscussionTarget(
+            channel_id=target.id,
+            telegram_chat_id=normalized_id,
+            title=title or username,
+        )
+        session.add(discussion)
+    else:
+        discussion.telegram_chat_id = normalized_id
+        if title and not discussion.title:
+            discussion.title = title
+
+    eligible_accounts: list[UUID] = list(account_ids)
+    if scenario_id is not None:
+        scenario = await get_one_or_404(
+            session,
+            select(Scenario).where(Scenario.id == scenario_id),
+            "Scenario not found",
+        )
+        target_id_str = str(target.id)
+        if target_id_str not in scenario.channel_ids:
+            scenario.channel_ids = list(scenario.channel_ids) + [target_id_str]
+            scenario_updated = True
+        if not eligible_accounts:
+            eligible_accounts = [UUID(aid) for aid in scenario.account_ids]
+
+    await log_event(
+        session,
+        event_type=SystemEventType.target_validated,
+        message=f"Discussion-group target {target.title} added via quick-add",
+        entity_type="target_channel",
+        entity_id=str(target.id),
+        payload={
+            "telegram_chat_id": normalized_id,
+            "target_type": TargetType.discussion_group.value,
+            "scenario_id": str(scenario_id) if scenario_id else None,
+            "join_accounts": [str(a) for a in eligible_accounts],
+        },
+    )
+
+    await session.commit()
+    await session.refresh(target)
+    return target, eligible_accounts, scenario_updated
 
 
 async def bulk_create_proxies(

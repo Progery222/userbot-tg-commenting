@@ -19,5 +19,17 @@ async def get_db_session() -> AsyncIterator[AsyncSession]:
 
 
 async def init_db() -> None:
+    from sqlalchemy import text
+
+    is_pg = "postgresql" in settings.database_url
     async with engine.begin() as conn:
+        if is_pg:
+            await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         await conn.run_sync(Base.metadata.create_all, checkfirst=True)
+        if is_pg:
+            await conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_semantic_memory_chunks_embedding_hnsw "
+                    "ON semantic_memory_chunks USING hnsw (embedding vector_cosine_ops)"
+                )
+            )

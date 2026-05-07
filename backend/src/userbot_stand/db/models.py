@@ -14,10 +14,14 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
+from pgvector.sqlalchemy import Vector
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
+from userbot_stand.config import get_settings
 from userbot_stand.db.base import Base
+
+_EMBEDDING_DIM = get_settings().openai_embedding_dim
 
 
 def utcnow() -> datetime:
@@ -42,6 +46,7 @@ class AccountStatus(str, enum.Enum):
 class ProxyType(str, enum.Enum):
     socks5 = "socks5"
     http = "http"
+    mtproto = "mtproto"
 
 
 class DraftStatus(str, enum.Enum):
@@ -119,6 +124,11 @@ class TargetValidationStatus(str, enum.Enum):
     invalid = "invalid"
 
 
+class TargetType(str, enum.Enum):
+    channel = "channel"
+    discussion_group = "discussion_group"
+
+
 class Account(Base):
     __tablename__ = "accounts"
 
@@ -155,6 +165,8 @@ class Account(Base):
     spam_restricted_until: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    telegram_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    is_premium: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow
     )
@@ -248,6 +260,7 @@ class OutboundProxy(Base):
     password_ref: Mapped[str | None] = mapped_column(String(255), nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    secret: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow
     )
@@ -288,6 +301,10 @@ class TargetChannel(Base):
     telegram_channel_id: Mapped[str] = mapped_column(String(64), unique=True)
     username: Mapped[str | None] = mapped_column(String(255), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    target_type: Mapped[TargetType] = mapped_column(
+        Enum(TargetType), default=TargetType.channel, server_default=TargetType.channel.value
+    )
+    invite_link: Mapped[str | None] = mapped_column(String(255), nullable=True)
     validation_status: Mapped[TargetValidationStatus] = mapped_column(
         Enum(TargetValidationStatus), default=TargetValidationStatus.unknown
     )
@@ -334,6 +351,7 @@ class Scenario(Base):
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     channel_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
     account_ids: Mapped[list[str]] = mapped_column(JSON, default=list)
+    account_tags: Mapped[list[str]] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow
     )
@@ -512,9 +530,61 @@ class SemanticMemoryChunk(Base):
     source: Mapped[str] = mapped_column(String(32), default="dialog")
     text: Mapped[str] = mapped_column(Text)
     extra: Mapped[dict] = mapped_column(JSON, default=dict)
-    embedding: Mapped[list[float]] = mapped_column(JSON, default=list)  # portable; use pgvector later if needed
+    embedding: Mapped[list[float] | None] = mapped_column(
+        Vector(_EMBEDDING_DIM), nullable=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow
+    )
+
+
+class UserRole(str, enum.Enum):
+    viewer = "viewer"
+    operator = "operator"
+    admin = "admin"
+
+
+class AdminUser(Base):
+    """Operator account for the dashboard. Replaces the single ADMIN_TOKEN over time."""
+
+    __tablename__ = "admin_users"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    username: Mapped[str] = mapped_column(String(64), unique=True)
+    password_hash: Mapped[str] = mapped_column(String(255))
+    role: Mapped[UserRole] = mapped_column(Enum(UserRole), default=UserRole.viewer)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow
+    )
+    last_login_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+
+
+class RuleEngineRule(Base):
+    """User-defined Trigger → Conditions → Actions rule, evaluated at runtime."""
+
+    __tablename__ = "rule_engine_rules"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    name: Mapped[str] = mapped_column(String(255), unique=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    priority: Mapped[int] = mapped_column(Integer, default=100)
+    trigger: Mapped[dict] = mapped_column(JSON, default=dict)
+    conditions: Mapped[list[dict]] = mapped_column(JSON, default=list)
+    actions: Mapped[list[dict]] = mapped_column(JSON, default=list)
+    account_tags: Mapped[list[str]] = mapped_column(JSON, default=list)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )
 
 

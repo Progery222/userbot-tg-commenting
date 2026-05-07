@@ -8,6 +8,7 @@ import uuid
 from typing import Any
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from userbot_stand.config import get_settings
@@ -78,3 +79,26 @@ async def ingest_semantic_chunk(
     await session.commit()
     await session.refresh(chunk)
     return chunk
+
+
+async def retrieve_relevant(
+    session: AsyncSession,
+    *,
+    account_id: UUID,
+    query_embedding: list[float],
+    k: int = 5,
+) -> list[SemanticMemoryChunk]:
+    """Find top-k semantically similar chunks for an account by cosine distance."""
+    if not query_embedding:
+        return []
+    stmt = (
+        select(SemanticMemoryChunk)
+        .where(
+            SemanticMemoryChunk.account_id == account_id,
+            SemanticMemoryChunk.embedding.is_not(None),
+        )
+        .order_by(SemanticMemoryChunk.embedding.cosine_distance(query_embedding))
+        .limit(k)
+    )
+    result = await session.execute(stmt)
+    return list(result.scalars().all())
