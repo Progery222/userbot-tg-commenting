@@ -13,7 +13,9 @@ import type {
   WorkerHealth,
 } from "@/types";
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "http://localhost:8000";
+/** Same-origin /api in dev (Vite proxy) or full URL if set. Matches API_PORT 8088 by default. */
+export const API_BASE =
+  (import.meta.env.VITE_API_BASE_URL as string | undefined)?.trim() || "/api";
 
 function getToken(): string {
   return localStorage.getItem("adminToken") ?? "";
@@ -66,8 +68,13 @@ export async function loadAllData() {
     apiFetch<EventItem[]>("/events"),
     apiFetch<WorkerHealth>("/health/workers"),
   ]);
+  const accountsResult = results[0] as PromiseSettledResult<Account[]>;
+  if (accountsResult.status === "rejected") {
+    const r = accountsResult.reason;
+    throw r instanceof Error ? r : new Error(String(r));
+  }
   return {
-    accounts: settled(results[0] as PromiseSettledResult<Account[]>, []),
+    accounts: accountsResult.value,
     sessions: settled(results[1] as PromiseSettledResult<AccountSession[]>, []),
     profiles: settled(results[2] as PromiseSettledResult<ClientProfile[]>, []),
     approvalTasks: settled(results[3] as PromiseSettledResult<ApprovalTask[]>, []),

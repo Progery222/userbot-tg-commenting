@@ -24,6 +24,7 @@ import {
 import { Badge } from "@/components/ui/badge";
 import {
   Plus,
+  Pencil,
   Loader2,
   Activity,
   AlertTriangle,
@@ -39,8 +40,10 @@ type FormState = {
   publish_delay_seconds: number;
   allow_reassignment_on_block: boolean;
   approval_required: boolean;
+  is_active: boolean;
   target_ids: string[];
   account_ids: string[];
+  account_tags: string[];
 };
 
 const defaultForm: FormState = {
@@ -50,14 +53,19 @@ const defaultForm: FormState = {
   publish_delay_seconds: 0,
   allow_reassignment_on_block: false,
   approval_required: false,
+  is_active: true,
   target_ids: [],
   account_ids: [],
+  account_tags: [],
 };
 
 export function ScenariosPage() {
   const { data, loading, error, refresh } = useApp();
   const t = useT();
   const [formOpen, setFormOpen] = useState(false);
+  const [editingScenarioId, setEditingScenarioId] = useState<string | null>(
+    null
+  );
   const [form, setForm] = useState<FormState>(defaultForm);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -70,6 +78,8 @@ export function ScenariosPage() {
   const [quickAdding, setQuickAdding] = useState(false);
   const [quickError, setQuickError] = useState<string | null>(null);
   const [quickInfo, setQuickInfo] = useState<string | null>(null);
+  /** Обычная супергруппа / тест: реагировать на все сообщения (не только «пост канала»). */
+  const [quickPlainGroup, setQuickPlainGroup] = useState(true);
 
   const updateForm = useCallback(
     <K extends keyof FormState>(key: K, value: FormState[K]) => {
@@ -106,6 +116,26 @@ export function ScenariosPage() {
     setForm(defaultForm);
     setSubmitError(null);
     setSubmitSuccess(false);
+    setEditingScenarioId(null);
+  }, []);
+
+  const openEditScenario = useCallback((s: Scenario) => {
+    setSubmitError(null);
+    setSubmitSuccess(false);
+    setEditingScenarioId(s.id);
+    setForm({
+      name: s.name,
+      prompt_template: s.prompt_template ?? "",
+      reaction_count: s.reaction_count,
+      publish_delay_seconds: s.publish_delay_seconds,
+      allow_reassignment_on_block: s.allow_reassignment_on_block,
+      approval_required: s.approval_required ?? true,
+      is_active: s.is_active ?? true,
+      target_ids: [...s.channel_ids],
+      account_ids: [...s.account_ids],
+      account_tags: [...(s.account_tags ?? [])],
+    });
+    setFormOpen(true);
   }, []);
 
   const handleQuickAddDiscussion = useCallback(async () => {
@@ -128,6 +158,7 @@ export function ScenariosPage() {
           group_id: quickGroupId.trim(),
           invite_link: quickInvite.trim() || null,
           account_ids: form.account_ids,
+          plain_group: quickPlainGroup,
         }),
       });
       setQuickInfo(
@@ -147,35 +178,49 @@ export function ScenariosPage() {
     } finally {
       setQuickAdding(false);
     }
-  }, [quickGroupId, quickInvite, form.account_ids, refresh]);
+  }, [quickGroupId, quickInvite, quickPlainGroup, form.account_ids, refresh]);
 
   const handleSubmit = useCallback(async () => {
     setSubmitting(true);
     setSubmitError(null);
     try {
-      await apiFetch<Scenario>("/scenarios", {
-        method: "POST",
-        body: JSON.stringify({
-          name: form.name,
-          prompt_template: form.prompt_template,
-          reaction_count: form.reaction_count,
-          publish_delay_seconds: form.publish_delay_seconds,
-          allow_reassignment_on_block: form.allow_reassignment_on_block,
-          approval_required: form.approval_required,
-          channel_ids: form.target_ids,
-          account_ids: form.account_ids,
-        }),
-      });
+      const body = {
+        name: form.name,
+        prompt_template: form.prompt_template,
+        reaction_count: form.reaction_count,
+        publish_delay_seconds: form.publish_delay_seconds,
+        allow_reassignment_on_block: form.allow_reassignment_on_block,
+        approval_required: form.approval_required,
+        channel_ids: form.target_ids,
+        account_ids: form.account_ids,
+        account_tags: form.account_tags,
+        ...(editingScenarioId ? { is_active: form.is_active } : {}),
+      };
+      if (editingScenarioId) {
+        await apiFetch<Scenario>(`/scenarios/${editingScenarioId}`, {
+          method: "PATCH",
+          body: JSON.stringify(body),
+        });
+      } else {
+        await apiFetch<Scenario>("/scenarios", {
+          method: "POST",
+          body: JSON.stringify(body),
+        });
+      }
       setSubmitSuccess(true);
       await refresh();
     } catch (err) {
       setSubmitError(
-        err instanceof Error ? err.message : t("scenarios.failed")
+        err instanceof Error
+          ? err.message
+          : editingScenarioId
+            ? t("scenarios.saveFailed")
+            : t("scenarios.failed")
       );
     } finally {
       setSubmitting(false);
     }
-  }, [form, refresh]);
+  }, [form, editingScenarioId, refresh, t]);
 
   if (loading) {
     return (
@@ -219,7 +264,12 @@ export function ScenariosPage() {
             {t("scenarios.subtitle")}
           </p>
         </div>
-        <Button onClick={() => setFormOpen(true)}>
+        <Button
+          onClick={() => {
+            resetForm();
+            setFormOpen(true);
+          }}
+        >
           <Plus className="mr-2 h-4 w-4" />
           {t("scenarios.createButton")}
         </Button>
@@ -229,10 +279,16 @@ export function ScenariosPage() {
         <Card className="border-primary/20">
           <CardHeader>
             <CardTitle className="flex items-center gap-2">
-              <Plus className="h-4 w-4 text-primary" />
-              {t("scenarios.createTitle")}
+              {editingScenarioId ? (
+                <Pencil className="h-4 w-4 text-primary" />
+              ) : (
+                <Plus className="h-4 w-4 text-primary" />
+              )}
+              {editingScenarioId ? t("scenarios.editTitle") : t("scenarios.createTitle")}
             </CardTitle>
-            <CardDescription>{t("scenarios.createDesc")}</CardDescription>
+            <CardDescription>
+              {editingScenarioId ? t("scenarios.editDesc") : t("scenarios.createDesc")}
+            </CardDescription>
           </CardHeader>
           <CardContent>
             {submitError && (
@@ -245,8 +301,16 @@ export function ScenariosPage() {
             {submitSuccess ? (
               <div className="flex flex-col items-center justify-center py-8">
                 <CheckCircle2 className="h-12 w-12 text-emerald-600 dark:text-emerald-400" />
-                <p className="mt-4 text-lg font-semibold">{t("scenarios.successTitle")}</p>
-                <p className="text-sm text-muted-foreground">{t("scenarios.successDesc")}</p>
+                <p className="mt-4 text-lg font-semibold">
+                  {editingScenarioId
+                    ? t("scenarios.successUpdated")
+                    : t("scenarios.successTitle")}
+                </p>
+                <p className="text-sm text-muted-foreground">
+                  {editingScenarioId
+                    ? t("scenarios.successDescUpdated")
+                    : t("scenarios.successDesc")}
+                </p>
                 <Button
                   className="mt-6"
                   onClick={() => {
@@ -330,45 +394,63 @@ export function ScenariosPage() {
                     />
                   </div>
                 </div>
-                <div className="space-y-2 rounded-md border border-dashed p-3">
-                  <Label>Быстро добавить группу обсуждений</Label>
-                  <p className="text-xs text-muted-foreground">
-                    Введите ID (например, -1001234567890), @username или
-                    https://t.me/... Бэкенд создаст цель и автоматически
-                    поставит join-jobs для выбранных аккаунтов.
-                  </p>
-                  <div className="flex flex-col gap-2 md:flex-row">
-                    <Input
-                      placeholder="-100… или @group или https://t.me/+hash"
-                      value={quickGroupId}
-                      onChange={(e) => setQuickGroupId(e.target.value)}
-                      disabled={quickAdding}
-                    />
-                    <Input
-                      placeholder="invite-link (для приватных)"
-                      value={quickInvite}
-                      onChange={(e) => setQuickInvite(e.target.value)}
-                      disabled={quickAdding}
-                    />
-                    <Button
-                      type="button"
-                      variant="outline"
-                      onClick={handleQuickAddDiscussion}
-                      disabled={quickAdding || !quickGroupId.trim()}
-                    >
-                      {quickAdding && (
-                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                      )}
-                      Добавить
-                    </Button>
+                {!editingScenarioId && (
+                  <div className="space-y-2 rounded-md border border-dashed p-3">
+                    <Label>Быстро добавить группу обсуждений</Label>
+                    <p className="text-xs text-muted-foreground">
+                      Введите ID (например, -1001234567890), @username или
+                      https://t.me/... Бэкенд создаст цель и автоматически
+                      поставит join-jobs для выбранных аккаунтов.
+                    </p>
+                    <div className="flex items-center gap-2">
+                      <input
+                        id="quick_plain_group"
+                        type="checkbox"
+                        checked={quickPlainGroup}
+                        onChange={(e) => setQuickPlainGroup(e.target.checked)}
+                        className="h-4 w-4 rounded border-border"
+                        disabled={quickAdding}
+                      />
+                      <Label htmlFor="quick_plain_group" className="font-normal text-sm">
+                        {t("scenarios.quickPlainGroup")}
+                      </Label>
+                    </div>
+                    <p className="text-xs text-muted-foreground -mt-1 pl-6">
+                      {t("scenarios.quickPlainGroupHint")}
+                    </p>
+                    <div className="flex flex-col gap-2 md:flex-row">
+                      <Input
+                        placeholder="-100… или @group или https://t.me/+hash"
+                        value={quickGroupId}
+                        onChange={(e) => setQuickGroupId(e.target.value)}
+                        disabled={quickAdding}
+                      />
+                      <Input
+                        placeholder="invite-link (для приватных)"
+                        value={quickInvite}
+                        onChange={(e) => setQuickInvite(e.target.value)}
+                        disabled={quickAdding}
+                      />
+                      <Button
+                        type="button"
+                        variant="outline"
+                        onClick={handleQuickAddDiscussion}
+                        disabled={quickAdding || !quickGroupId.trim()}
+                      >
+                        {quickAdding && (
+                          <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                        )}
+                        Добавить
+                      </Button>
+                    </div>
+                    {quickError && (
+                      <p className="text-xs text-red-600">{quickError}</p>
+                    )}
+                    {quickInfo && (
+                      <p className="text-xs text-emerald-600">{quickInfo}</p>
+                    )}
                   </div>
-                  {quickError && (
-                    <p className="text-xs text-red-600">{quickError}</p>
-                  )}
-                  {quickInfo && (
-                    <p className="text-xs text-emerald-600">{quickInfo}</p>
-                  )}
-                </div>
+                )}
                 <div className="space-y-2">
                   <Label>{t("scenarios.channelIds")}</Label>
                   <div className="rounded-md border p-3 space-y-2 max-h-48 overflow-auto">
@@ -410,6 +492,20 @@ export function ScenariosPage() {
                     {t("scenarios.approvalRequired")}
                   </Label>
                 </div>
+                {editingScenarioId && (
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="is_active"
+                      type="checkbox"
+                      checked={form.is_active}
+                      onChange={(e) => updateForm("is_active", e.target.checked)}
+                      className="h-4 w-4 rounded border-border"
+                    />
+                    <Label htmlFor="is_active" className="font-normal">
+                      {t("scenarios.scenarioActive")}
+                    </Label>
+                  </div>
+                )}
                 <div className="space-y-2">
                   <Label>{t("scenarios.accounts")}</Label>
                   <div className="rounded-md border p-3 space-y-2">
@@ -454,7 +550,9 @@ export function ScenariosPage() {
                     {submitting && (
                       <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                     )}
-                    {t("common.create")}
+                    {editingScenarioId
+                      ? t("scenarios.saveChanges")
+                      : t("common.create")}
                   </Button>
                   <Button
                     variant="outline"
@@ -495,6 +593,9 @@ export function ScenariosPage() {
                   <TableHead>{t("scenarios.colChannels")}</TableHead>
                   <TableHead>{t("scenarios.accounts")}</TableHead>
                   <TableHead>{t("scenarios.colFloodReassign")}</TableHead>
+                  <TableHead className="w-[100px] text-right">
+                    {t("scenarios.colActions")}
+                  </TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -530,6 +631,18 @@ export function ScenariosPage() {
                       {scenario.allow_reassignment_on_block
                         ? t("common.yes")
                         : t("common.no")}
+                    </TableCell>
+                    <TableCell className="text-right">
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-8 gap-1"
+                        onClick={() => openEditScenario(scenario)}
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                        {t("scenarios.edit")}
+                      </Button>
                     </TableCell>
                   </TableRow>
                 ))}

@@ -1,4 +1,4 @@
-import { useState, useCallback } from "react";
+import { Fragment, useState, useCallback } from "react";
 import { useApp } from "@/components/app-provider";
 import { apiFetch } from "@/lib/api";
 import { cn } from "@/lib/utils";
@@ -38,6 +38,7 @@ import {
   LogIn,
   Lock,
   Unlink,
+  Settings2,
   ChevronRight,
   ChevronLeft,
   Smartphone,
@@ -47,7 +48,7 @@ import {
   AlertTriangle,
   Activity,
 } from "lucide-react";
-import type { Account, ProxyItem, AccountSession } from "@/types";
+import type { Account, ProxyItem, AccountSession, ClientProfile } from "@/types";
 import { SessionImportCard } from "@/components/session-import-card";
 
 type WizardStep = 1 | 2 | 3 | 4;
@@ -230,6 +231,30 @@ export function AccountsPage() {
   const [wizardSuccess, setWizardSuccess] = useState(false);
   const [wizardError, setWizardError] = useState<string | null>(null);
   const [wizardSubmitting, setWizardSubmitting] = useState(false);
+  /** Inline Telegram login (after account already exists). */
+  const [loginCodeByAccount, setLoginCodeByAccount] = useState<
+    Record<string, string>
+  >({});
+  const [loginPasswordByAccount, setLoginPasswordByAccount] = useState<
+    Record<string, string>
+  >({});
+  const [authBusyId, setAuthBusyId] = useState<string | null>(null);
+  const [authFlowError, setAuthFlowError] = useState<string | null>(null);
+  /** Shown after account toolbar actions (lock, proxy, etc.). */
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+
+  /** Inline client profile (required before POST /auth/start). */
+  const [profilePanelAccountId, setProfilePanelAccountId] = useState<
+    string | null
+  >(null);
+  const [profileFormInline, setProfileFormInline] = useState({
+    device_label: defaultForm.device_label,
+    system_version: defaultForm.system_version,
+    app_version: defaultForm.app_version,
+    lang_code: defaultForm.lang_code,
+  });
+  const [profileSaving, setProfileSaving] = useState(false);
+  const [profileError, setProfileError] = useState<string | null>(null);
 
   const updateForm = useCallback(
     <K extends keyof WizardForm>(key: K, value: WizardForm[K]) => {
@@ -388,28 +413,123 @@ export function AccountsPage() {
         | "lock"
         | "unbind_proxy"
     ) => {
+      setActionNotice(null);
       try {
         if (action === "lock") {
           await apiFetch(`/accounts/${id}/client-profile/lock`, {
             method: "POST",
           });
+          setActionNotice("Профиль клиента зафиксирован (lock).");
         } else if (action === "unbind_proxy") {
           await apiFetch(`/accounts/${id}/proxy`, {
             method: "DELETE",
           });
+          setActionNotice("Прокси отвязан.");
         } else {
           await apiFetch(`/accounts/${id}/actions`, {
             method: "POST",
             body: JSON.stringify({ action }),
           });
+          setActionNotice("Действие применено.");
         }
         await refresh();
-      } catch {
-        // silently handled; refresh will show latest state
+      } catch (err) {
+        setActionNotice(
+          err instanceof Error ? err.message : "Не удалось выполнить действие"
+        );
       }
     },
     [refresh]
   );
+
+  /** Sends SMS/Telegram code via telegram-worker (POST /auth/start). */
+  const startTelegramLogin = useCallback(
+    async (id: string) => {
+      setAuthBusyId(id);
+      try {
+        await apiFetch("/auth/start", {
+          method: "POST",
+          body: JSON.stringify({ account_id: id }),
+        });
+        setAuthFlowError(null);
+        await refresh();
+      } catch (err) {
+        setAuthFlowError(
+          err instanceof Error ? err.message : "Failed to start Telegram login"
+        );
+      } finally {
+        setAuthBusyId(null);
+      }
+    },
+    [refresh]
+  );
+
+  const submitInlineAuthComplete = useCallback(
+    async (id: string) => {
+      setAuthBusyId(id);
+      try {
+        await apiFetch(`/auth/${id}/complete`, {
+          method: "POST",
+          body: JSON.stringify({
+            code: loginCodeByAccount[id]?.trim() || null,
+            password: loginPasswordByAccount[id]?.trim() || null,
+          }),
+        });
+        setAuthFlowError(null);
+        await refresh();
+      } catch (err) {
+        setAuthFlowError(
+          err instanceof Error ? err.message : "Failed to complete login"
+        );
+      } finally {
+        setAuthBusyId(null);
+      }
+    },
+    [loginCodeByAccount, loginPasswordByAccount, refresh]
+  );
+
+  const openProfilePanel = useCallback(
+    (id: string) => {
+      setProfileError(null);
+      const prof = data?.profiles?.find((p) => p.account_id === id);
+      setProfileFormInline({
+        device_label: prof?.device_label ?? defaultForm.device_label,
+        system_version: prof?.system_version ?? defaultForm.system_version,
+        app_version: prof?.app_version ?? defaultForm.app_version,
+        lang_code: prof?.lang_code ?? defaultForm.lang_code,
+      });
+      setProfilePanelAccountId((prev) => (prev === id ? null : id));
+    },
+    [data?.profiles]
+  );
+
+  const saveProfileInline = useCallback(async () => {
+    if (!profilePanelAccountId) return;
+    setProfileSaving(true);
+    setProfileError(null);
+    try {
+      const lang = profileFormInline.lang_code.trim() || "en";
+      await apiFetch(`/accounts/${profilePanelAccountId}/client-profile`, {
+        method: "PUT",
+        body: JSON.stringify({
+          device_label: profileFormInline.device_label.trim(),
+          system_version: profileFormInline.system_version.trim(),
+          app_version: profileFormInline.app_version.trim(),
+          lang_code: lang,
+          system_lang_code: lang,
+        }),
+      });
+      await refresh();
+      setProfilePanelAccountId(null);
+      setAuthFlowError(null);
+    } catch (e) {
+      setProfileError(
+        e instanceof Error ? e.message : "Failed to save client profile"
+      );
+    } finally {
+      setProfileSaving(false);
+    }
+  }, [profilePanelAccountId, profileFormInline, refresh]);
 
   const sessionsByAccount = new Map<string, AccountSession>();
   data?.sessions.forEach((s) => sessionsByAccount.set(s.account_id, s));
@@ -445,6 +565,8 @@ export function AccountsPage() {
 
   const accounts = data?.accounts ?? [];
   const proxies = data?.proxies ?? [];
+  const profilesByAccount = new Map<string, ClientProfile>();
+  data?.profiles?.forEach((p) => profilesByAccount.set(p.account_id, p));
 
   return (
     <div className="space-y-6">
@@ -820,6 +942,30 @@ export function AccountsPage() {
           </CardDescription>
         </CardHeader>
         <CardContent>
+          {authFlowError && (
+            <div className="mb-4 flex items-center gap-2 rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/30 dark:text-red-400">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              {authFlowError}
+            </div>
+          )}
+          {profileError && (
+            <div className="mb-4 flex items-center gap-2 rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700 dark:border-red-900 dark:bg-red-950/30 dark:text-red-400">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              {profileError}
+            </div>
+          )}
+          {actionNotice && (
+            <div
+              className={cn(
+                "mb-4 rounded-md border p-3 text-sm",
+                actionNotice.startsWith("{") || actionNotice.includes("401")
+                  ? "border-red-200 bg-red-50 text-red-700 dark:border-red-900 dark:bg-red-950/30 dark:text-red-400"
+                  : "border-emerald-200 bg-emerald-50 text-emerald-800 dark:border-emerald-900 dark:bg-emerald-950/30 dark:text-emerald-200"
+              )}
+            >
+              {actionNotice}
+            </div>
+          )}
           {accounts.length === 0 ? (
             <div className="flex h-32 items-center justify-center text-sm text-muted-foreground">
               No accounts configured yet.
@@ -840,13 +986,23 @@ export function AccountsPage() {
               <TableBody>
                 {accounts.map((account) => {
                   const session = sessionsByAccount.get(account.id);
+                  const authStep = session?.auth_step ?? "idle";
                   return (
-                    <TableRow key={account.id}>
+                    <Fragment key={account.id}>
+                      <TableRow>
                       <TableCell className="font-medium">
                         {account.label}
                         {account.is_canary && (
                           <Badge variant="outline" className="ml-2">
                             Canary
+                          </Badge>
+                        )}
+                        {!profilesByAccount.has(account.id) && (
+                          <Badge
+                            variant="outline"
+                            className="ml-2 border-amber-300 text-amber-800 dark:border-amber-800 dark:text-amber-200"
+                          >
+                            Нет профиля
                           </Badge>
                         )}
                       </TableCell>
@@ -860,9 +1016,7 @@ export function AccountsPage() {
                         <StatusBadge status={account.status} />
                       </TableCell>
                       <TableCell>
-                        <AuthStepBadge
-                          step={session?.auth_step ?? "idle"}
-                        />
+                        <AuthStepBadge step={authStep} />
                       </TableCell>
                       <TableCell>
                         {session?.listener_running ? (
@@ -920,12 +1074,30 @@ export function AccountsPage() {
                             variant="ghost"
                             size="icon"
                             className="h-8 w-8"
-                            title="Re-login"
-                            onClick={() =>
-                              handleAction(account.id, "relogin")
-                            }
+                            title="Профиль клиента (Telethon): сохраните до входа"
+                            onClick={() => openProfilePanel(account.id)}
                           >
-                            <LogIn className="h-4 w-4" />
+                            <Settings2
+                              className={cn(
+                                "h-4 w-4",
+                                !profilesByAccount.has(account.id) &&
+                                  "text-amber-600 dark:text-amber-400"
+                              )}
+                            />
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            size="icon"
+                            className="h-8 w-8"
+                            title="Send Telegram login code"
+                            disabled={authBusyId === account.id}
+                            onClick={() => void startTelegramLogin(account.id)}
+                          >
+                            {authBusyId === account.id ? (
+                              <Loader2 className="h-4 w-4 animate-spin" />
+                            ) : (
+                              <LogIn className="h-4 w-4" />
+                            )}
                           </Button>
                           <Button
                             variant="ghost"
@@ -952,6 +1124,214 @@ export function AccountsPage() {
                         </div>
                       </TableCell>
                     </TableRow>
+                    {profilePanelAccountId === account.id && (
+                      <TableRow className="bg-muted/30 hover:bg-muted/30">
+                        <TableCell colSpan={7} className="py-4">
+                          <div className="space-y-4">
+                            <p className="text-sm text-muted-foreground">
+                              Эти поля имитируют устройство в Telegram (как в
+                              мастере добавления, шаг Profile). Сохраните, затем
+                              нажмите кнопку входа.
+                            </p>
+                            <div className="grid gap-4 md:grid-cols-2">
+                              <div className="space-y-2">
+                                <Label>ОС (шаблон)</Label>
+                                <Select
+                                  value={
+                                    profileFormInline.system_version.startsWith(
+                                      "iOS"
+                                    )
+                                      ? "ios"
+                                      : "android"
+                                  }
+                                  onValueChange={(v) => {
+                                    const preset = osPresets[v];
+                                    if (preset) {
+                                      setProfileFormInline((prev) => ({
+                                        ...prev,
+                                        device_label: preset.device_label,
+                                        system_version: preset.system_version,
+                                        app_version: preset.app_version,
+                                      }));
+                                    }
+                                  }}
+                                >
+                                  <SelectTrigger>
+                                    <SelectValue placeholder="ОС" />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <SelectItem value="ios">iOS</SelectItem>
+                                    <SelectItem value="android">
+                                      Android
+                                    </SelectItem>
+                                  </SelectContent>
+                                </Select>
+                              </div>
+                              <div className="space-y-2">
+                                <Label htmlFor={`plang-${account.id}`}>
+                                  Язык (lang_code)
+                                </Label>
+                                <Input
+                                  id={`plang-${account.id}`}
+                                  value={profileFormInline.lang_code}
+                                  onChange={(e) =>
+                                    setProfileFormInline((prev) => ({
+                                      ...prev,
+                                      lang_code: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="en"
+                                />
+                              </div>
+                            </div>
+                            <div className="grid gap-4 md:grid-cols-3">
+                              <div className="space-y-2">
+                                <Label htmlFor={`pdev-${account.id}`}>
+                                  Модель устройства
+                                </Label>
+                                <Input
+                                  id={`pdev-${account.id}`}
+                                  value={profileFormInline.device_label}
+                                  onChange={(e) =>
+                                    setProfileFormInline((prev) => ({
+                                      ...prev,
+                                      device_label: e.target.value,
+                                    }))
+                                  }
+                                />
+                              </div>
+                              <div className="space-y-2">
+                                <Label htmlFor={`pos-${account.id}`}>
+                                  Версия ОС
+                                </Label>
+                                <Input
+                                  id={`pos-${account.id}`}
+                                  value={profileFormInline.system_version}
+                                  onChange={(e) =>
+                                    setProfileFormInline((prev) => ({
+                                      ...prev,
+                                      system_version: e.target.value,
+                                    }))
+                                  }
+                                />
+                              </div>
+                              <div className="space-y-2">
+                                <Label htmlFor={`papp-${account.id}`}>
+                                  Версия приложения TG
+                                </Label>
+                                <Input
+                                  id={`papp-${account.id}`}
+                                  value={profileFormInline.app_version}
+                                  onChange={(e) =>
+                                    setProfileFormInline((prev) => ({
+                                      ...prev,
+                                      app_version: e.target.value,
+                                    }))
+                                  }
+                                />
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap gap-2">
+                              <Button
+                                onClick={() => void saveProfileInline()}
+                                disabled={
+                                  profileSaving ||
+                                  !profileFormInline.device_label.trim() ||
+                                  !profileFormInline.system_version.trim() ||
+                                  !profileFormInline.app_version.trim()
+                                }
+                              >
+                                {profileSaving && (
+                                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                                )}
+                                Сохранить профиль
+                              </Button>
+                              <Button
+                                variant="outline"
+                                onClick={() => {
+                                  setProfilePanelAccountId(null);
+                                  setProfileError(null);
+                                }}
+                                disabled={profileSaving}
+                              >
+                                Отмена
+                              </Button>
+                            </div>
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    )}
+                    {(authStep === "code_requested" ||
+                      authStep === "password_required") && (
+                      <TableRow className="bg-muted/30 hover:bg-muted/30">
+                        <TableCell colSpan={7} className="py-4">
+                          <div className="flex flex-col gap-4 sm:flex-row sm:items-end">
+                            {authStep === "code_requested" && (
+                              <div className="flex-1 space-y-2">
+                                <Label htmlFor={`code-${account.id}`}>
+                                  Код из SMS / Telegram
+                                </Label>
+                                <Input
+                                  id={`code-${account.id}`}
+                                  value={loginCodeByAccount[account.id] ?? ""}
+                                  onChange={(e) =>
+                                    setLoginCodeByAccount((prev) => ({
+                                      ...prev,
+                                      [account.id]: e.target.value,
+                                    }))
+                                  }
+                                  placeholder="Например 12345"
+                                />
+                              </div>
+                            )}
+                            {authStep === "password_required" && (
+                              <div className="flex-1 space-y-2">
+                                <Label htmlFor={`pw-${account.id}`}>
+                                  Пароль 2FA
+                                </Label>
+                                <Input
+                                  id={`pw-${account.id}`}
+                                  type="password"
+                                  value={
+                                    loginPasswordByAccount[account.id] ?? ""
+                                  }
+                                  onChange={(e) =>
+                                    setLoginPasswordByAccount((prev) => ({
+                                      ...prev,
+                                      [account.id]: e.target.value,
+                                    }))
+                                  }
+                                />
+                              </div>
+                            )}
+                            <Button
+                              onClick={() =>
+                                void submitInlineAuthComplete(account.id)
+                              }
+                              disabled={
+                                authBusyId === account.id ||
+                                (authStep === "code_requested" &&
+                                  !loginCodeByAccount[account.id]?.trim()) ||
+                                (authStep === "password_required" &&
+                                  !loginPasswordByAccount[account.id]?.trim())
+                              }
+                            >
+                              {authBusyId === account.id ? (
+                                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                              ) : null}
+                              Подтвердить вход
+                            </Button>
+                          </div>
+                          <p className="mt-2 text-xs text-muted-foreground">
+                            Если после кнопки входа шаг не стал «Code
+                            Requested», нажмите «Обновить» в меню: воркер
+                            обрабатывает очередь асинхронно. Нужен сохранённый
+                            профиль клиента (мастер, шаг Profile).
+                          </p>
+                        </TableCell>
+                      </TableRow>
+                    )}
+                  </Fragment>
                   );
                 })}
               </TableBody>

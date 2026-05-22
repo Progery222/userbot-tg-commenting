@@ -65,7 +65,7 @@ async def test_publish_job_blocks_without_discussion_target(session_factory, mon
                 account_ids=[account.id],
             ),
         )
-        post = await create_detected_post(
+        post, _ = await create_detected_post(
             session,
             DetectedPostCreate(channel_id=target.id, telegram_post_id="11", message_text="hello", raw_payload={}),
         )

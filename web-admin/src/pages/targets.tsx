@@ -1,4 +1,4 @@
-import { useState, useCallback } from "react";
+import { useState, useCallback, useMemo } from "react";
 import { useApp } from "@/components/app-provider";
 import { useT } from "@/lib/i18n";
 import { apiFetch } from "@/lib/api";
@@ -52,6 +52,9 @@ export function TargetsPage() {
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitSuccess, setSubmitSuccess] = useState(false);
+  const [resolveAccountId, setResolveAccountId] = useState("");
+  const [resolveBusyId, setResolveBusyId] = useState<string | null>(null);
+  const [resolveMessage, setResolveMessage] = useState<string | null>(null);
 
   const update = useCallback(
     <K extends keyof FormState>(key: K, value: FormState[K]) =>
@@ -106,6 +109,49 @@ export function TargetsPage() {
     }
   }, [form, refresh, t]);
 
+  const targets = data?.targets ?? [];
+  const accounts = data?.accounts ?? [];
+  const sessionsByAccount = useMemo(() => {
+    const m = new Map<string, { auth_step: string }>();
+    data?.sessions?.forEach((s) => m.set(s.account_id, s));
+    return m;
+  }, [data?.sessions]);
+
+  const resolveReadyAccounts = useMemo(
+    () =>
+      accounts.filter((a) => {
+        if (a.status !== "connected") return false;
+        return sessionsByAccount.get(a.id)?.auth_step === "authorized";
+      }),
+    [accounts, sessionsByAccount]
+  );
+
+  const runResolveDiscussion = useCallback(
+    async (targetId: string) => {
+      setResolveMessage(null);
+      if (!resolveAccountId) {
+        setResolveMessage(t("targets.resolveNeedAccount"));
+        return;
+      }
+      setResolveBusyId(targetId);
+      try {
+        await apiFetch(`/targets/${targetId}/validate`, {
+          method: "POST",
+          body: JSON.stringify({ account_id: resolveAccountId }),
+        });
+        setResolveMessage("OK — discussion сохранён, статус valid.");
+        await refresh();
+      } catch (e) {
+        setResolveMessage(
+          e instanceof Error ? e.message : t("targets.failed")
+        );
+      } finally {
+        setResolveBusyId(null);
+      }
+    },
+    [resolveAccountId, refresh, t]
+  );
+
   if (loading) {
     return (
       <div className="flex h-96 items-center justify-center">
@@ -131,9 +177,6 @@ export function TargetsPage() {
       </div>
     );
   }
-
-  const targets = data?.targets ?? [];
-  const accounts = data?.accounts ?? [];
 
   return (
     <div className="space-y-6">
@@ -303,7 +346,33 @@ export function TargetsPage() {
             {targets.length} {t("targets.configured")}
           </CardDescription>
         </CardHeader>
-        <CardContent>
+        <CardContent className="space-y-4">
+          <div className="rounded-md border border-border bg-muted/30 p-4 space-y-2">
+            <Label htmlFor="resolve_account">{t("targets.resolveAccount")}</Label>
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
+              <select
+                id="resolve_account"
+                value={resolveAccountId}
+                onChange={(e) => setResolveAccountId(e.target.value)}
+                className="w-full max-w-md rounded-md border border-input bg-background px-3 py-2 text-sm sm:flex-1"
+              >
+                <option value="">—</option>
+                {resolveReadyAccounts.map((a) => (
+                  <option key={a.id} value={a.id}>
+                    {a.label} ({a.phone_number})
+                  </option>
+                ))}
+              </select>
+            </div>
+            <p className="text-xs text-muted-foreground">
+              {t("targets.resolveDiscussionHint")}
+            </p>
+            {resolveMessage && (
+              <p className="text-sm text-muted-foreground whitespace-pre-wrap break-all">
+                {resolveMessage}
+              </p>
+            )}
+          </div>
           {targets.length === 0 ? (
             <div className="flex h-32 items-center justify-center text-sm text-muted-foreground">
               {t("targets.empty")}
@@ -316,21 +385,61 @@ export function TargetsPage() {
                   <TableHead>{t("targets.colChannelId")}</TableHead>
                   <TableHead>{t("targets.colUsername")}</TableHead>
                   <TableHead>{t("targets.colStatus")}</TableHead>
+                  <TableHead className="text-right">{t("targets.colActions")}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {targets.map((tg) => (
-                  <TableRow key={tg.id}>
-                    <TableCell className="font-medium">{tg.title}</TableCell>
-                    <TableCell className="font-mono text-xs">{tg.telegram_channel_id}</TableCell>
-                    <TableCell>{tg.username ? `@${tg.username}` : "—"}</TableCell>
-                    <TableCell>
-                      <Badge variant={tg.validation_status === "valid" ? "default" : "outline"}>
-                        {tg.validation_status}
-                      </Badge>
-                    </TableCell>
-                  </TableRow>
-                ))}
+                {targets.map((tg) => {
+                  const isChannel =
+                    !tg.target_type || tg.target_type === "channel";
+                  return (
+                    <TableRow key={tg.id}>
+                      <TableCell className="font-medium">{tg.title}</TableCell>
+                      <TableCell className="font-mono text-xs">
+                        {tg.telegram_channel_id}
+                      </TableCell>
+                      <TableCell>
+                        {tg.username ? `@${tg.username}` : "—"}
+                      </TableCell>
+                      <TableCell>
+                        <Badge
+                          variant={
+                            tg.validation_status === "valid"
+                              ? "default"
+                              : "outline"
+                          }
+                        >
+                          {tg.validation_status}
+                        </Badge>
+                      </TableCell>
+                      <TableCell className="text-right">
+                        {isChannel ? (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="sm"
+                            disabled={
+                              resolveBusyId === tg.id ||
+                              resolveReadyAccounts.length === 0
+                            }
+                            onClick={() => void runResolveDiscussion(tg.id)}
+                          >
+                            {resolveBusyId === tg.id ? (
+                              <>
+                                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                                {t("targets.resolveRunning")}
+                              </>
+                            ) : (
+                              t("targets.resolveDiscussion")
+                            )}
+                          </Button>
+                        ) : (
+                          "—"
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
               </TableBody>
             </Table>
           )}

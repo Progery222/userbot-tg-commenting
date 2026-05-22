@@ -136,6 +136,12 @@ class TargetChannelRead(ORMModel):
     created_at: datetime
 
 
+class TargetChannelUpdate(BaseModel):
+    """Partial update for admin corrections (e.g. switch plain group vs channel discussion)."""
+
+    target_type: TargetType | None = None
+
+
 class QuickAddDiscussionRequest(BaseModel):
     """Add a discussion-group target by ID/username; auto-queues join for accounts."""
 
@@ -158,6 +164,11 @@ class QuickAddDiscussionRequest(BaseModel):
         description="Accounts to enqueue join for. If empty and scenario_id is set, "
         "uses scenario.account_ids. If both empty, no joins are queued.",
     )
+    plain_group: bool = Field(
+        default=False,
+        description="If true, target is an ordinary supergroup: react to all new messages. "
+        "If false (default), target is a channel-linked discussion: only channel-synced roots.",
+    )
 
 
 class QuickAddDiscussionResponse(BaseModel):
@@ -175,6 +186,19 @@ class ScenarioCreate(BaseModel):
     approval_required: bool = True
     publish_delay_seconds: int = Field(default=60, ge=0)
     allow_reassignment_on_block: bool = False
+    channel_ids: list[UUID] = Field(default_factory=list)
+    account_ids: list[UUID] = Field(default_factory=list)
+    account_tags: list[str] = Field(default_factory=list)
+
+
+class ScenarioUpdate(BaseModel):
+    name: str
+    prompt_template: str
+    reaction_count: int = Field(default=1, ge=1)
+    approval_required: bool = True
+    publish_delay_seconds: int = Field(default=60, ge=0)
+    allow_reassignment_on_block: bool = False
+    is_active: bool = True
     channel_ids: list[UUID] = Field(default_factory=list)
     account_ids: list[UUID] = Field(default_factory=list)
     account_tags: list[str] = Field(default_factory=list)

@@ -1,10 +1,13 @@
-import { createContext, useContext, useEffect, useRef, useState, useCallback } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  useCallback,
+} from "react";
 import type { AppData } from "@/lib/api";
-import { loadAllData } from "@/lib/api";
-
-const API_BASE =
-  (import.meta.env.VITE_API_BASE_URL as string | undefined) ??
-  "http://localhost:8080";
+import { API_BASE, loadAllData } from "@/lib/api";
 
 interface AppState {
   data: AppData | null;
@@ -43,6 +46,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
       setLoading(false);
     }
   }, [adminToken]);
+
+  /** Initial load + reload when the token is set/changed (debounced so typing does not hammer the API). */
+  useEffect(() => {
+    if (!adminToken.trim()) {
+      setData(null);
+      return;
+    }
+    const t = window.setTimeout(() => {
+      void refresh();
+    }, 400);
+    return () => window.clearTimeout(t);
+  }, [adminToken, refresh]);
 
   const refreshDebounceRef = useRef<number | null>(null);
   const scheduleRefresh = useCallback(() => {

@@ -70,11 +70,15 @@ export type ProxyItem = {
 export type Scenario = {
   id: string;
   name: string;
+  prompt_template: string;
   reaction_count: number;
   publish_delay_seconds: number;
   allow_reassignment_on_block: boolean;
+  approval_required: boolean;
+  is_active: boolean;
   channel_ids: string[];
   account_ids: string[];
+  account_tags: string[];
 };
 
 export type Target = {
@@ -82,6 +86,7 @@ export type Target = {
   title: string;
   telegram_channel_id: string;
   username: string | null;
+  target_type?: string;
   validation_status: string;
   last_validation_error: string | null;
 };

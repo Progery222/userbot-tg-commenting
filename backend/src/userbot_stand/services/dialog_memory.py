@@ -19,6 +19,21 @@ from userbot_stand.services.control_plane import log_event
 logger = logging.getLogger(__name__)
 
 
+def _cosine_similarity(a: list[float], b: list[float]) -> float:
+    if not a or not b or len(a) != len(b):
+        return 0.0
+    dot = 0.0
+    na = 0.0
+    nb = 0.0
+    for x, y in zip(a, b, strict=False):
+        dot += x * y
+        na += x * x
+        nb += y * y
+    if na <= 0.0 or nb <= 0.0:
+        return 0.0
+    return dot / ((na**0.5) * (nb**0.5))
+
+
 def _redis_key(account_id: UUID) -> str:
     return f"dialog:buffer:{account_id}"
 
@@ -88,17 +103,18 @@ async def retrieve_relevant(
     query_embedding: list[float],
     k: int = 5,
 ) -> list[SemanticMemoryChunk]:
-    """Find top-k semantically similar chunks for an account by cosine distance."""
+    """Find top-k semantically similar chunks (cosine sim) for JSON-stored embeddings."""
     if not query_embedding:
         return []
-    stmt = (
-        select(SemanticMemoryChunk)
-        .where(
-            SemanticMemoryChunk.account_id == account_id,
-            SemanticMemoryChunk.embedding.is_not(None),
-        )
-        .order_by(SemanticMemoryChunk.embedding.cosine_distance(query_embedding))
-        .limit(k)
+    stmt = select(SemanticMemoryChunk).where(
+        SemanticMemoryChunk.account_id == account_id,
+        SemanticMemoryChunk.embedding.is_not(None),
     )
     result = await session.execute(stmt)
-    return list(result.scalars().all())
+    rows = list(result.scalars().all())
+    scored = sorted(
+        rows,
+        key=lambda r: _cosine_similarity(query_embedding, r.embedding or []),
+        reverse=True,
+    )
+    return scored[:k]

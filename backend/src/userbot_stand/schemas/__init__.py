@@ -22,9 +22,11 @@ from userbot_stand.schemas.entities import (
     PublishJobRead,
     ScenarioCreate,
     ScenarioRead,
+    ScenarioUpdate,
     TargetValidationRequest,
     TargetChannelCreate,
     TargetChannelRead,
+    TargetChannelUpdate,
     WorkerHealth,
 )
 
@@ -52,8 +54,10 @@ __all__ = [
     "PublishJobRead",
     "ScenarioCreate",
     "ScenarioRead",
+    "ScenarioUpdate",
     "TargetValidationRequest",
     "TargetChannelCreate",
     "TargetChannelRead",
+    "TargetChannelUpdate",
     "WorkerHealth",
 ]

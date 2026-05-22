@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     DateTime,
     Enum,
@@ -14,14 +15,10 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
 )
-from pgvector.sqlalchemy import Vector
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from userbot_stand.config import get_settings
 from userbot_stand.db.base import Base
-
-_EMBEDDING_DIM = get_settings().openai_embedding_dim
 
 
 def utcnow() -> datetime:
@@ -127,6 +124,9 @@ class TargetValidationStatus(str, enum.Enum):
 class TargetType(str, enum.Enum):
     channel = "channel"
     discussion_group = "discussion_group"
+    # Обычная супергруппа / тестовая группа без привязки к каналу: новые сообщения
+    # от пользователей тоже считаются «постами» (в отличие от discussion_group).
+    group_chat = "group_chat"
 
 
 class Account(Base):
@@ -165,7 +165,7 @@ class Account(Base):
     spam_restricted_until: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
-    telegram_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    telegram_user_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     is_premium: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow
@@ -530,9 +530,7 @@ class SemanticMemoryChunk(Base):
     source: Mapped[str] = mapped_column(String(32), default="dialog")
     text: Mapped[str] = mapped_column(Text)
     extra: Mapped[dict] = mapped_column(JSON, default=dict)
-    embedding: Mapped[list[float] | None] = mapped_column(
-        Vector(_EMBEDDING_DIM), nullable=True
-    )
+    embedding: Mapped[list[float]] = mapped_column(JSON, nullable=False, default=list)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow
     )

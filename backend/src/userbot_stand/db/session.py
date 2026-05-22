@@ -27,9 +27,18 @@ async def init_db() -> None:
             await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
         await conn.run_sync(Base.metadata.create_all, checkfirst=True)
         if is_pg:
-            await conn.execute(
+            res = await conn.execute(
                 text(
-                    "CREATE INDEX IF NOT EXISTS ix_semantic_memory_chunks_embedding_hnsw "
-                    "ON semantic_memory_chunks USING hnsw (embedding vector_cosine_ops)"
+                    "SELECT udt_name FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = 'semantic_memory_chunks' "
+                    "AND column_name = 'embedding'"
                 )
             )
+            row = res.fetchone()
+            if row is not None and row[0] == "vector":
+                await conn.execute(
+                    text(
+                        "CREATE INDEX IF NOT EXISTS ix_semantic_memory_chunks_embedding_hnsw "
+                        "ON semantic_memory_chunks USING hnsw (embedding vector_cosine_ops)"
+                    )
+                )

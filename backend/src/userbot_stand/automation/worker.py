@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from uuid import UUID
 
 from sqlalchemy import select
@@ -16,6 +17,8 @@ from userbot_stand.services.dialog_memory import (
     retrieve_relevant,
 )
 from userbot_stand.services.queue import QueueTopics, dequeue, enqueue
+
+logger = logging.getLogger(__name__)
 
 
 async def _eligible_accounts(session, scenario: Scenario) -> list[Account]:
@@ -68,7 +71,6 @@ async def _eligible_accounts(session, scenario: Scenario) -> list[Account]:
 
 async def process_draft_request(payload: dict) -> None:
     post_id = UUID(payload["post_id"])
-    channel_id = payload["channel_id"]
     generator = OpenAIDraftGenerator()
     embedder = OpenAIEmbeddingClient()
     async with SessionLocal() as session:
@@ -78,16 +80,34 @@ async def process_draft_request(payload: dict) -> None:
         channel_result = await session.execute(select(TargetChannel).where(TargetChannel.id == post.channel_id))
         target_channel = channel_result.scalar_one()
         if target_channel.validation_status != TargetValidationStatus.valid:
+            logger.warning(
+                "Draft request skipped: target %s not valid for post %s",
+                post.channel_id,
+                post_id,
+            )
             return
         scenario_result = await session.execute(select(Scenario).where(Scenario.is_active.is_(True)))
+        post_channel_key = str(post.channel_id)
         scenarios = [
             scenario
             for scenario in scenario_result.scalars().all()
-            if channel_id in scenario.channel_ids
+            if post_channel_key in scenario.channel_ids
         ]
+        if not scenarios:
+            logger.warning(
+                "Draft request skipped: no active scenario lists channel %s (post %s)",
+                post_channel_key,
+                post_id,
+            )
+            return
         discussion_result = await session.execute(select(DiscussionTarget).where(DiscussionTarget.channel_id == post.channel_id))
         discussion_target = discussion_result.scalar_one_or_none()
-        if discussion_target is None:
+        if discussion_target is None and target_channel.target_type != TargetType.group_chat:
+            logger.warning(
+                "Draft request skipped: discussion row missing for target %s (post %s)",
+                post.channel_id,
+                post_id,
+            )
             return
         post_embedding = await embedder.embed(post.message_text or "")
         for scenario in scenarios:
@@ -128,7 +148,10 @@ async def process_draft_request(payload: dict) -> None:
                 # резолвит linked discussion и шлёт в тред.
                 # Discussion-group mode: entity=группа (мы уже там), reply_to=msg_id
                 # корня треда (= форвард поста канала в группу).
-                if target_channel.target_type == TargetType.discussion_group:
+                if target_channel.target_type in (
+                    TargetType.discussion_group,
+                    TargetType.group_chat,
+                ):
                     publish_meta = {
                         "discussion_entity": target_channel.telegram_channel_id,
                         "reply_to": post.telegram_post_id,

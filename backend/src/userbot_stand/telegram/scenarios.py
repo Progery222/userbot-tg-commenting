@@ -49,6 +49,48 @@ _DEFAULT_JOIN_DAILY_MIN = 5
 _DEFAULT_JOIN_DAILY_MAX = 10
 
 
+def _telegram_id_lookup_keys(telegram_channel_id: str) -> set[str]:
+    """String forms to match Telethon chat_id vs DB ``telegram_channel_id``.
+
+    Often stored as ``-100xxxxxxxxxx`` while ``event.chat_id`` may use the bare
+    ``xxxxxxxxxx`` (or vice versa).
+    """
+    t = str(telegram_channel_id).strip()
+    keys: set[str] = {t}
+    if t.startswith("-100") and len(t) > 4 and t[4:].isdigit():
+        keys.add(t[4:])
+    if t.lstrip("-").isdigit():
+        try:
+            n = int(t)
+            keys.add(str(n))
+            s = str(n)
+            if s.startswith("-100") and len(s) > 4 and s[4:].isdigit():
+                keys.add(s[4:])
+        except ValueError:
+            pass
+    return {k for k in keys if k}
+
+
+def _event_chat_lookup_keys(event: events.NewMessage.Event) -> list[str]:
+    ordered: list[str] = []
+    chat_id = getattr(event, "chat_id", None)
+    if chat_id is not None:
+        s = str(chat_id)
+        ordered.append(s)
+        if s.startswith("-100") and len(s) > 4 and s[4:].isdigit():
+            ordered.append(s[4:])
+    peer = getattr(event, "peer_id", None)
+    if isinstance(peer, PeerChannel):
+        ordered.append(str(peer.channel_id))
+    seen: set[str] = set()
+    out: list[str] = []
+    for k in ordered:
+        if k and k not in seen:
+            seen.add(k)
+            out.append(k)
+    return out
+
+
 class CommentScenario:
     """Listens to target broadcast channels and queues comment drafts for new posts."""
 
@@ -118,7 +160,10 @@ class CommentScenario:
             proxy=proxy,
         )
 
-        channel_map = {str(target.telegram_channel_id): target for target in targets}
+        channel_map: dict[str, TargetChannel] = {}
+        for target in targets:
+            for key in _telegram_id_lookup_keys(target.telegram_channel_id):
+                channel_map[key] = target
 
         def _chat_ref(target):
             if target.username:
@@ -137,10 +182,18 @@ class CommentScenario:
         except Exception:
             logger.exception("Failed to attach PM/mention handlers for account %s", account_id)
 
+        # Фильтр по `out` вместо incoming=… в декораторе: надёжнее для megagroup / совместимости Telethon.
         @client.on(events.NewMessage(chats=chats))
         async def on_new_message(event: events.NewMessage.Event) -> None:
-            event_chat_id = str(getattr(event, "chat_id", ""))
-            target = channel_map.get(event_chat_id)
+            if getattr(event.message, "out", False):
+                return
+            if getattr(event.message, "action", None) is not None:
+                return
+            target: TargetChannel | None = None
+            for key in _event_chat_lookup_keys(event):
+                target = channel_map.get(key)
+                if target is not None:
+                    break
             if target is None:
                 for item in targets:
                     if item.username and f"@{item.username}".lstrip("@") == str(
@@ -150,10 +203,8 @@ class CommentScenario:
                         break
             if target is None:
                 return
-            # Для discussion-группы пропускаем только корни тредов: сообщения,
-            # автоматически опубликованные каналом-владельцем (from_id = peerChannel).
-            # Любые другие сообщения в группе — это пользовательские комментарии,
-            # на которые мы не должны реагировать.
+            # discussion_group: только корни тредов (пост канала, from_id = PeerChannel).
+            # group_chat: обычная группа / тест — реагируем на любое новое сообщение.
             if target.target_type == TargetType.discussion_group:
                 from_id = getattr(event.message, "from_id", None)
                 if not isinstance(from_id, PeerChannel):
@@ -164,7 +215,7 @@ class CommentScenario:
                     raw = _json.loads(
                         _json.dumps(event.message.to_dict(), default=str)
                     )
-                    post = await create_detected_post(
+                    post, created = await create_detected_post(
                         session,
                         DetectedPostCreate(
                             channel_id=target.id,
@@ -174,16 +225,21 @@ class CommentScenario:
                             raw_payload=raw,
                         ),
                     )
-                    await enqueue(
-                        QueueTopics.draft_requests,
-                        {"post_id": str(post.id), "channel_id": str(post.channel_id)},
-                    )
+                    if created:
+                        await enqueue(
+                            QueueTopics.draft_requests,
+                            {
+                                "post_id": str(post.id),
+                                "channel_id": str(post.channel_id),
+                            },
+                        )
                 except Exception:
                     logger.exception(
                         "Failed to process detected post in comment scenario"
                     )
 
-        await mark_listener_state(session, account_id, running=True)
+        async with SessionLocal() as listener_session:
+            await mark_listener_state(listener_session, account_id, running=True)
         self._listeners[account_id] = client
         logger.info(
             "CommentScenario listener started for account %s on %d targets",

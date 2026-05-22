@@ -153,7 +153,7 @@ async def test_approval_creates_publish_job(session: AsyncSession) -> None:
             account_ids=[account.id],
         ),
     )
-    post = await create_detected_post(
+    post, _ = await create_detected_post(
         session,
         DetectedPostCreate(
             channel_id=target.id,
@@ -195,14 +195,16 @@ async def test_detected_post_and_draft_are_idempotent(session: AsyncSession) -> 
             account_ids=[account.id],
         ),
     )
-    post_one = await create_detected_post(
+    post_one, new_one = await create_detected_post(
         session,
         DetectedPostCreate(channel_id=target.id, telegram_post_id="99", message_text="hello", raw_payload={}),
     )
-    post_two = await create_detected_post(
+    post_two, new_two = await create_detected_post(
         session,
         DetectedPostCreate(channel_id=target.id, telegram_post_id="99", message_text="hello", raw_payload={}),
     )
+    assert new_one is True
+    assert new_two is False
     draft_one = await create_draft(
         session,
         scenario_id=scenario.id,

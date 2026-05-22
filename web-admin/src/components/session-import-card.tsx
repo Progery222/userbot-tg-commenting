@@ -11,12 +11,9 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Upload, FileArchive, FileCode2, FileText } from "lucide-react";
+import { API_BASE } from "@/lib/api";
 
 type ImportMode = "tdata" | "session_file" | "string";
-
-const API_BASE =
-  (import.meta.env.VITE_API_BASE_URL as string | undefined) ??
-  "http://localhost:8080";
 
 const MODE_INFO: Record<ImportMode, { label: string; hint: string; icon: React.ComponentType<{className?: string}> }> = {
   tdata: {

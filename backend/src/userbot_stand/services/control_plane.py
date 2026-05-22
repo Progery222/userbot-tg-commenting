@@ -47,7 +47,9 @@ from userbot_stand.schemas.entities import (
     DetectedPostCreate,
     OutboundProxyCreate,
     ScenarioCreate,
+    ScenarioUpdate,
     TargetChannelCreate,
+    TargetChannelUpdate,
 )
 from userbot_stand.services.security import encrypt_bytes
 
@@ -391,6 +393,21 @@ async def list_target_channels(session: AsyncSession) -> list[TargetChannel]:
     return list(result.scalars().all())
 
 
+async def patch_target_channel(
+    session: AsyncSession, target_id: UUID, payload: TargetChannelUpdate
+) -> TargetChannel:
+    channel = await get_one_or_404(
+        session,
+        select(TargetChannel).where(TargetChannel.id == target_id),
+        "Target channel not found",
+    )
+    if payload.target_type is not None:
+        channel.target_type = payload.target_type
+    await session.commit()
+    await session.refresh(channel)
+    return channel
+
+
 async def validate_target_channel(
     session: AsyncSession,
     *,
@@ -465,6 +482,37 @@ async def create_scenario(session: AsyncSession, payload: ScenarioCreate) -> Sce
     return scenario
 
 
+async def update_scenario(
+    session: AsyncSession, scenario_id: UUID, payload: ScenarioUpdate
+) -> Scenario:
+    scenario = await get_one_or_404(
+        session,
+        select(Scenario).where(Scenario.id == scenario_id),
+        "Scenario not found",
+    )
+    scenario.name = payload.name
+    scenario.prompt_template = payload.prompt_template
+    scenario.reaction_count = payload.reaction_count
+    scenario.approval_required = payload.approval_required
+    scenario.publish_delay_seconds = payload.publish_delay_seconds
+    scenario.allow_reassignment_on_block = payload.allow_reassignment_on_block
+    scenario.is_active = payload.is_active
+    scenario.channel_ids = [str(item) for item in payload.channel_ids]
+    scenario.account_ids = [str(item) for item in payload.account_ids]
+    scenario.account_tags = list(payload.account_tags or [])
+    scenario.updated_at = utcnow()
+    try:
+        await session.commit()
+    except IntegrityError as exc:
+        await session.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Scenario name already exists",
+        ) from exc
+    await session.refresh(scenario)
+    return scenario
+
+
 async def list_scenarios(session: AsyncSession) -> list[Scenario]:
     result = await session.execute(
         select(Scenario).order_by(Scenario.created_at.desc())
@@ -474,7 +522,8 @@ async def list_scenarios(session: AsyncSession) -> list[Scenario]:
 
 async def create_detected_post(
     session: AsyncSession, payload: DetectedPostCreate
-) -> DetectedPost:
+) -> tuple[DetectedPost, bool]:
+    """Insert or return existing row. ``True`` = newly persisted (caller may enqueue work)."""
     existing_result = await session.execute(
         select(DetectedPost).where(
             DetectedPost.channel_id == payload.channel_id,
@@ -483,7 +532,7 @@ async def create_detected_post(
     )
     existing = existing_result.scalar_one_or_none()
     if existing is not None:
-        return existing
+        return existing, False
 
     post = DetectedPost(**payload.model_dump())
     session.add(post)
@@ -491,7 +540,7 @@ async def create_detected_post(
         await session.flush()
     except IntegrityError:
         await session.rollback()
-        return await get_one_or_404(
+        dup = await get_one_or_404(
             session,
             select(DetectedPost).where(
                 DetectedPost.channel_id == payload.channel_id,
@@ -499,6 +548,7 @@ async def create_detected_post(
             ),
             "Detected post not found after duplicate insert",
         )
+        return dup, False
     await log_event(
         session,
         event_type=SystemEventType.post_detected,
@@ -509,7 +559,7 @@ async def create_detected_post(
     )
     await session.commit()
     await session.refresh(post)
-    return post
+    return post, True
 
 
 async def list_detected_posts(session: AsyncSession) -> list[DetectedPost]:
@@ -1164,6 +1214,7 @@ async def quick_add_discussion_target(
     invite_link: str | None,
     scenario_id: UUID | None,
     account_ids: list[UUID],
+    plain_group: bool = False,
 ) -> tuple[TargetChannel, list[UUID], bool]:
     """Create a discussion-group target and return (target, joinable_account_ids, scenario_updated).
 
@@ -1180,8 +1231,12 @@ async def quick_add_discussion_target(
     existing = existing_result.scalar_one_or_none()
     scenario_updated = False
 
+    new_type = TargetType.group_chat if plain_group else TargetType.discussion_group
+
     if existing is not None:
         target = existing
+        if plain_group:
+            target.target_type = TargetType.group_chat
         if title and not target.title:
             target.title = title
         if username and not target.username:
@@ -1193,7 +1248,7 @@ async def quick_add_discussion_target(
             title=title or username or normalized_id,
             telegram_channel_id=normalized_id,
             username=username,
-            target_type=TargetType.discussion_group,
+            target_type=new_type,
             invite_link=final_invite,
             is_active=True,
             validation_status=TargetValidationStatus.valid,
@@ -1237,7 +1292,7 @@ async def quick_add_discussion_target(
         entity_id=str(target.id),
         payload={
             "telegram_chat_id": normalized_id,
-            "target_type": TargetType.discussion_group.value,
+            "target_type": target.target_type.value,
             "scenario_id": str(scenario_id) if scenario_id else None,
             "join_accounts": [str(a) for a in eligible_accounts],
         },

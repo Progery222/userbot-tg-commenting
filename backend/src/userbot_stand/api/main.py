@@ -58,9 +58,11 @@ from userbot_stand.schemas.entities import (
     QuickAddDiscussionResponse,
     ScenarioCreate,
     ScenarioRead,
+    ScenarioUpdate,
     SystemEventRead,
     TargetChannelCreate,
     TargetChannelRead,
+    TargetChannelUpdate,
     TargetValidationRequest,
     WorkerHealth,
     SessionStringImportRequest,
@@ -81,6 +83,7 @@ from userbot_stand.services.control_plane import (
     create_detected_post,
     create_proxy,
     create_scenario,
+    update_scenario,
     create_target_channel,
     get_account,
     get_account_session,
@@ -108,6 +111,7 @@ from userbot_stand.services.control_plane import (
     update_account_tags,
     update_account_schedule,
     validate_target_channel,
+    patch_target_channel,
     bulk_create_proxies,
 )
 from userbot_stand.services import session_import as session_import_service
@@ -310,6 +314,15 @@ async def list_targets_endpoint(session: AsyncSession = DBSessionDep) -> list[Ta
     return await list_target_channels(session)
 
 
+@app.patch("/targets/{target_id}", response_model=TargetChannelRead, dependencies=[AdminDep])
+async def patch_target_endpoint(
+    target_id: UUID,
+    payload: TargetChannelUpdate,
+    session: AsyncSession = DBSessionDep,
+) -> TargetChannel:
+    return await patch_target_channel(session, target_id, payload)
+
+
 @app.post("/targets/{target_id}/validate", response_model=TargetChannelRead, dependencies=[AdminDep])
 async def validate_target_endpoint(
     target_id: UUID,
@@ -326,13 +339,16 @@ async def validate_target_endpoint(
     if target is None:
         raise HTTPException(status_code=404, detail="Target not found")
     gateway = TelegramGateway()
-    validation = await gateway.validate_target(
-        account=account,
-        profile=profile,
-        session_blob=account_session.session_blob,
-        proxy=proxy,
-        channel_entity=target.username or target.telegram_channel_id,
-    )
+    try:
+        validation = await gateway.validate_target(
+            account=account,
+            profile=profile,
+            session_blob=account_session.session_blob,
+            proxy=proxy,
+            channel_entity=target.username or target.telegram_channel_id,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return await validate_target_channel(
         session,
         channel_id=target_id,
@@ -358,6 +374,7 @@ async def quick_add_discussion_endpoint(
         invite_link=payload.invite_link,
         scenario_id=payload.scenario_id,
         account_ids=payload.account_ids,
+        plain_group=payload.plain_group,
     )
 
     join_target = target.invite_link or target.telegram_channel_id
@@ -389,6 +406,13 @@ async def create_scenario_endpoint(payload: ScenarioCreate, session: AsyncSessio
     return await create_scenario(session, payload)
 
 
+@app.patch("/scenarios/{scenario_id}", response_model=ScenarioRead, dependencies=[AdminDep])
+async def update_scenario_endpoint(
+    scenario_id: UUID, payload: ScenarioUpdate, session: AsyncSession = DBSessionDep
+) -> Scenario:
+    return await update_scenario(session, scenario_id, payload)
+
+
 @app.get("/scenarios", response_model=list[ScenarioRead], dependencies=[AdminDep])
 async def list_scenarios_endpoint(session: AsyncSession = DBSessionDep) -> list[Scenario]:
     return await list_scenarios(session)
@@ -396,14 +420,14 @@ async def list_scenarios_endpoint(session: AsyncSession = DBSessionDep) -> list[
 
 @app.post("/posts", response_model=DetectedPostRead, dependencies=[AdminDep])
 async def create_post_endpoint(payload: DetectedPostCreate, session: AsyncSession = DBSessionDep) -> DetectedPostRead:
-    post = await create_detected_post(session, payload)
+    post, _created = await create_detected_post(session, payload)
     await queue.enqueue(queue.QueueTopics.draft_requests, {"post_id": str(post.id), "channel_id": str(post.channel_id)})
     return post
 
 
 @app.post("/dev/posts", response_model=DetectedPostRead, dependencies=[AdminDep])
 async def create_dry_run_post(payload: DryRunPostCreate, session: AsyncSession = DBSessionDep) -> DetectedPostRead:
-    post = await create_detected_post(
+    post, _created = await create_detected_post(
         session,
         DetectedPostCreate(
             channel_id=payload.channel_id,
